@@ -16,6 +16,7 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+/* Provide platform loading, process information and environment services. */
 #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
 #include "vkd3d_debug.h"
 
@@ -23,6 +24,9 @@
 
 #include <assert.h>
 #include <stdio.h>
+#ifdef _WIN32
+#include <wchar.h>
+#endif
 
 static bool vkd3d_parse_linux_release(const char *release, uint32_t *major, uint32_t *minor, uint32_t *patch)
 {
@@ -147,6 +151,46 @@ typedef struct _PROCESS_BASIC_INFORMATION {
 typedef NTSTATUS (* NTAPI PFN_NtQueryInformationProcess)(
     HANDLE ProcessHandle, PROCESSINFOCLASS ProcessInformationClass,
     PVOID ProcessInformation, ULONG ProcessInformationLength, PULONG ReturnLength);
+
+extern IMAGE_DOS_HEADER __ImageBase;
+
+_Use_decl_annotations_
+HMODULE
+Vkd3dLoadSiblingModule(
+    LPCWSTR pName
+    )
+{
+    WCHAR   path[32768];
+    WCHAR  *pFileName;
+    SIZE_T  nameLength;
+    DWORD   pathLength;
+
+    pathLength = GetModuleFileNameW((HMODULE)&__ImageBase, path, ARRAY_SIZE(path));
+    if (!pathLength) {
+        return NULL;
+    }
+
+    if (pathLength >= ARRAY_SIZE(path)) {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return NULL;
+    }
+
+    pFileName = wcsrchr(path, L'\\');
+    if (!pFileName) {
+        SetLastError(ERROR_BAD_PATHNAME);
+        return NULL;
+    }
+
+    ++pFileName;
+    nameLength = wcslen(pName) + 1;
+    if (nameLength > ARRAY_SIZE(path) - (pFileName - path)) {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return NULL;
+    }
+
+    memcpy(pFileName, pName, nameLength * sizeof(*pName));
+    return LoadLibraryExW(path, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+}
 
 vkd3d_module_t vkd3d_dlopen(const char *name)
 {

@@ -19,6 +19,7 @@
  *
  */
 
+/* Bind D3D12 device creation to DXGI and the paired Vulkan runtime. */
 #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
 
 #define VK_NO_PROTOTYPES
@@ -26,6 +27,7 @@
 #include <stdio.h>
 #include "vkd3d_win32.h"
 #include "dxcore_interface.h"
+#include <vulkan/vk_icd.h>
 #endif
 #include "vkd3d_sonames.h"
 #include "vkd3d.h"
@@ -316,6 +318,92 @@ static void passthrough_unix_environment(const char *env_name)
 }
 #endif
 
+#ifdef _WIN32
+_IRQL_requires_(PASSIVE_LEVEL)
+static BOOL
+D3d12LoadTurnip(VOID)
+{
+    PFN_vk_icdNegotiateLoaderICDInterfaceVersion pNegotiate;
+    PFN_vkGetInstanceProcAddr                   pGetInstanceProcAddr;
+    HMODULE                                    hModule;
+    UINT32                                     version;
+    VkResult                                   result;
+
+    hModule = Vkd3dLoadSiblingModule(L"vulkan_freedreno.dll");
+    if (!hModule) {
+        return FALSE;
+    }
+
+    pNegotiate = (PFN_vk_icdNegotiateLoaderICDInterfaceVersion)
+            GetProcAddress(hModule, "vk_icdNegotiateLoaderICDInterfaceVersion");
+    pGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)
+            GetProcAddress(hModule, "vk_icdGetInstanceProcAddr");
+    if (!pNegotiate ||
+        !pGetInstanceProcAddr) {
+        WARN("Turnip module %p: step=ICD-exports error=%lu.\n", hModule, GetLastError());
+        FreeLibrary(hModule);
+        return FALSE;
+    }
+
+    /* ICD interface v4 supplies the Win32 surface ABI for direct dispatch. */
+    version = CURRENT_LOADER_ICD_INTERFACE_VERSION;
+    result = pNegotiate(&version);
+    if (result != VK_SUCCESS ||
+        version < 4) {
+        WARN("Turnip module %p: step=ICD-negotiate result=%d version=%u.\n", hModule, result, version);
+        FreeLibrary(hModule);
+        return FALSE;
+    }
+
+    vulkan_module = hModule;
+    vulkan_vkGetInstanceProcAddr = pGetInstanceProcAddr;
+    INFO("Using application-local Turnip ICD, interface version %u.\n", version);
+    return TRUE;
+}
+
+static pthread_once_t DxgiOnce = PTHREAD_ONCE_INIT;
+static HMODULE        hDxgiModule;
+static HRESULT (WINAPI *pDxgiCreateFactory)(REFIID, void **);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static VOID
+D3d12LoadDxgi(VOID)
+{
+    hDxgiModule = Vkd3dLoadSiblingModule(L"dxgi.dll");
+    if (!hDxgiModule) {
+        hDxgiModule = LoadLibraryW(L"dxgi.dll");
+    }
+
+    if (!hDxgiModule) {
+        WARN("DXGI: step=load-module error=%lu.\n", GetLastError());
+        return;
+    }
+
+    pDxgiCreateFactory = (HRESULT (WINAPI *)(REFIID, void **))
+            GetProcAddress(hDxgiModule, "CreateDXGIFactory1");
+    if (!pDxgiCreateFactory) {
+        WARN("DXGI module %p: step=factory-export error=%lu.\n", hDxgiModule, GetLastError());
+        FreeLibrary(hDxgiModule);
+        hDxgiModule = NULL;
+    }
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static HRESULT
+D3d12CreateDxgiFactory(
+    _Outptr_ IDXGIFactory4 **ppFactory
+    )
+{
+    *ppFactory = NULL;
+    pthread_once(&DxgiOnce, D3d12LoadDxgi);
+    if (!pDxgiCreateFactory) {
+        return DXGI_ERROR_UNSUPPORTED;
+    }
+
+    return pDxgiCreateFactory(&IID_IDXGIFactory4, (VOID **)ppFactory);
+}
+#endif
+
 static void load_modules_once(void)
 {
 #ifdef _WIN32
@@ -328,7 +416,12 @@ static void load_modules_once(void)
         p___wineopenxr_GetVulkanInstanceExtensions =
                 (void *)GetProcAddress(wineopenxr_module, "__wineopenxr_GetVulkanInstanceExtensions");
     }
+
+    if (!vulkan_module) {
+        D3d12LoadTurnip();
+    }
 #endif
+
     if (!vulkan_module)
     {
 #ifdef _WIN32
@@ -371,7 +464,6 @@ static bool load_modules(void)
 }
 
 #ifdef _WIN32
-/* TODO: We need to attempt to dlopen() native DXVK DXGI. */
 static HRESULT d3d12_get_adapter(IDXGIAdapter **dxgi_adapter, IUnknown *adapter)
 {
     IDXCoreAdapter *dxcore_adapter = NULL;
@@ -380,7 +472,7 @@ static HRESULT d3d12_get_adapter(IDXGIAdapter **dxgi_adapter, IUnknown *adapter)
 
     if (!adapter)
     {
-        if (FAILED(hr = CreateDXGIFactory1(&IID_IDXGIFactory4, (void **)&factory)))
+        if (FAILED(hr = D3d12CreateDxgiFactory(&factory)))
         {
             WARN("Failed to create DXGI factory, hr %#x.\n", (int)hr);
             goto done;
@@ -403,7 +495,7 @@ static HRESULT d3d12_get_adapter(IDXGIAdapter **dxgi_adapter, IUnknown *adapter)
             WARN("Failed to get InstanceLuid property from dxcore adapter, hr %#x.\n", (int)hr);
             goto done;
         }
-        if (FAILED(hr = CreateDXGIFactory1(&IID_IDXGIFactory4, (void **)&factory)))
+        if (FAILED(hr = D3d12CreateDxgiFactory(&factory)))
         {
             WARN("Failed to create DXGI factory, hr %#x.\n", (int)hr);
             goto done;
@@ -687,8 +779,14 @@ static HRESULT STDMETHODCALLTYPE d3d12core_CreateDeviceFromFactory(
         FIXME("Ignoring adapter.\n");
 #endif
 
-    if (FAILED(hr = vkd3d_create_instance_global(&instance)))
+    hr = vkd3d_create_instance_global(&instance);
+    if (FAILED(hr)) {
+#ifdef _WIN32
+        goto out_release_adapter;
+#else
         return hr;
+#endif
+    }
 
     memset(&device_create_info, 0, sizeof(device_create_info));
     device_create_info.minimum_feature_level = minimum_feature_level;

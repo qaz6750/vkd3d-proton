@@ -29,6 +29,21 @@
 
 typedef void* vkd3d_module_t;
 
+#ifdef _WIN32
+/* The caller owns the returned module reference. */
+#ifdef __cplusplus
+extern "C" {
+#endif
+_IRQL_requires_(PASSIVE_LEVEL)
+HMODULE
+Vkd3dLoadSiblingModule(
+    _In_z_ LPCWSTR pName
+    );
+#ifdef __cplusplus
+}
+#endif
+#endif
+
 vkd3d_module_t vkd3d_dlopen(const char *name);
 
 void *vkd3d_dlsym(vkd3d_module_t handle, const char *symbol);

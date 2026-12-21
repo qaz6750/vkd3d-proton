@@ -19,6 +19,7 @@
  *
  */
 
+/* Dispatch D3D12 exports to the paired core runtime. */
 #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
 
 /* Make sure that we don't create a log file intended for d3d12core.dll.
@@ -74,8 +75,20 @@ static bool load_d3d12core_module(const char *module_name)
         /* We link directly to d3d12core, however we still need to dlopen + dlsym
          * as both shared libraries export D3D12GetInterface, so we need to do this
          * to avoid confusing the linker. */
-        if ((d3d12core_module = vkd3d_dlopen(module_name)))
-            d3d12core_D3D12GetInterface = (PFN_D3D12_GET_INTERFACE)vkd3d_dlsym(d3d12core_module, "D3D12GetInterface");
+#ifdef _WIN32
+        if (!strcmp(module_name, SONAME_D3D12CORE)) {
+            d3d12core_module = Vkd3dLoadSiblingModule(L"d3d12core.dll");
+        }
+#endif
+
+        if (!d3d12core_module) {
+            d3d12core_module = vkd3d_dlopen(module_name);
+        }
+
+        if (d3d12core_module) {
+            d3d12core_D3D12GetInterface = (PFN_D3D12_GET_INTERFACE)
+                    vkd3d_dlsym(d3d12core_module, "D3D12GetInterface");
+        }
 
         if (!d3d12core_D3D12GetInterface)
         {

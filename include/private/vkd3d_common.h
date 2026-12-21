@@ -332,13 +332,13 @@ static inline uint64_t vkd3d_get_current_time_ns(void)
 #endif
 }
 
-#ifdef _MSC_VER
+#if defined(_MSC_VER) && (defined(_M_IX86) || (defined(_M_X64) && !defined(_M_ARM64EC)))
 #pragma intrinsic(__rdtsc)
 #endif
 
 static inline uint64_t vkd3d_get_current_time_ticks(void)
 {
-#ifdef _MSC_VER
+#if defined(_MSC_VER) && (defined(_M_IX86) || (defined(_M_X64) && !defined(_M_ARM64EC)))
     return __rdtsc();
 #elif defined(__i386__) || (defined(__x86_64__) && !defined(__arm64ec__))
     return __builtin_ia32_rdtsc();

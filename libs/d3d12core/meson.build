@@ -5,7 +5,7 @@ d3d12core_src = [
 
 if vkd3d_platform == 'windows'
   d3d12core_name_prefix = ''
-  d3d12core_dependencies = [ vkd3d_dep, lib_gdi32, lib_dxgi ]
+  d3d12core_dependencies = [ vkd3d_dep, lib_gdi32 ]
   windows = import('windows')
   d3d12core_res = windows.compile_resources('version.rc')
 else
