@@ -1,0 +1,3 @@
+LIBRARY qcdx_d3d12
+EXPORTS
+    OpenAdapter12=qcdx_d3d12_arm64.OpenAdapter12

@@ -1,0 +1,4 @@
+EXPORTS
+    Vkd3dCreateDeviceFromLuid
+    Vkd3dSerializeVersionedRootSignature=vkd3d_serialize_versioned_root_signature
+    Vkd3dComputeDxbcChecksum=vkd3d_compute_dxbc_checksum

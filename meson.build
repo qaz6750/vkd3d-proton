@@ -167,7 +167,7 @@ if vkd3d_platform == 'windows'
   if vkd3d_compiler.has_link_argument('-static-libstdc++')
     add_global_link_arguments('-static-libstdc++', language : [ 'cpp' ])
   endif
-  if vkd3d_compiler.has_link_argument('/NOIMPLIB')
+  if not get_option('enable_qcdx_umd') and vkd3d_compiler.has_link_argument('/NOIMPLIB')
     add_global_link_arguments('/NOIMPLIB', language : [ 'c', 'cpp' ])
   endif
   if not vkd3d_is_clang and vkd3d_compiler.has_link_argument('/NOEXP')

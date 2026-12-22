@@ -329,7 +329,14 @@ D3d12LoadTurnip(VOID)
     UINT32                                     version;
     VkResult                                   result;
 
+#if defined(_M_IX86) || defined(__i386__)
+    hModule = Vkd3dLoadSiblingModule(L"vulkan_freedreno_x86.dll");
+    if (!hModule) {
+        hModule = Vkd3dLoadSiblingModule(L"vulkan_freedreno.dll");
+    }
+#else
     hModule = Vkd3dLoadSiblingModule(L"vulkan_freedreno.dll");
+#endif
     if (!hModule) {
         return FALSE;
     }
@@ -731,6 +738,124 @@ static HRESULT vkd3d_create_instance_global(struct vkd3d_instance **out_instance
 
     return hr;
 }
+
+#ifdef _WIN32
+/* The DDI owns adapter discovery and the returned device reference. */
+_IRQL_requires_(PASSIVE_LEVEL)
+HRESULT WINAPI
+Vkd3dCreateDeviceFromLuid(
+    _In_ const LUID *pAdapterLuid,
+    _In_ D3D_FEATURE_LEVEL minimumFeatureLevel,
+    _In_ REFIID riid,
+    _Outptr_ VOID **ppDevice
+    )
+{
+    struct vkd3d_device_create_info createInfo;
+    struct vkd3d_instance *pInstance;
+    VkPhysicalDeviceIDProperties idProperties;
+    VkPhysicalDeviceProperties2 properties;
+    VkPhysicalDevice *pPhysicalDevices;
+    VkPhysicalDevice physicalDevice;
+    VkInstance instance;
+    PFN_vkEnumeratePhysicalDevices pEnumeratePhysicalDevices;
+    PFN_vkGetPhysicalDeviceProperties2 pGetPhysicalDeviceProperties2;
+    UINT32 deviceCount;
+    UINT32 deviceIndex;
+    VkResult result;
+    HRESULT status;
+
+    if (!ppDevice) {
+        return E_INVALIDARG;
+    }
+
+    *ppDevice = NULL;
+    if (!pAdapterLuid ||
+        !(pAdapterLuid->LowPart || pAdapterLuid->HighPart)) {
+        return E_INVALIDARG;
+    }
+
+    status = vkd3d_create_instance_global(&pInstance);
+    if (FAILED(status)) {
+        return status;
+    }
+
+    instance = vkd3d_instance_get_vk_instance(pInstance);
+    pEnumeratePhysicalDevices = (PFN_vkEnumeratePhysicalDevices)
+            vulkan_vkGetInstanceProcAddr(instance, "vkEnumeratePhysicalDevices");
+    pGetPhysicalDeviceProperties2 = (PFN_vkGetPhysicalDeviceProperties2)
+            vulkan_vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2");
+    pPhysicalDevices = NULL;
+    physicalDevice = VK_NULL_HANDLE;
+    status = DXGI_ERROR_NOT_FOUND;
+    if (!pEnumeratePhysicalDevices ||
+        !pGetPhysicalDeviceProperties2) {
+        status = DXGI_ERROR_UNSUPPORTED;
+        goto cleanup;
+    }
+
+    /* Adapter discovery can change between the count and fill queries. */
+    do {
+        free(pPhysicalDevices);
+        pPhysicalDevices = NULL;
+        deviceCount = 0;
+        result = pEnumeratePhysicalDevices(instance, &deviceCount, NULL);
+        if (result != VK_SUCCESS) {
+            status = E_FAIL;
+            goto cleanup;
+        }
+        if (!deviceCount) {
+            goto cleanup;
+        }
+
+        pPhysicalDevices = calloc(deviceCount, sizeof(*pPhysicalDevices));
+        if (!pPhysicalDevices) {
+            status = E_OUTOFMEMORY;
+            goto cleanup;
+        }
+
+        result = pEnumeratePhysicalDevices(instance, &deviceCount, pPhysicalDevices);
+    } while (result == VK_INCOMPLETE);
+    if (result != VK_SUCCESS) {
+        status = E_FAIL;
+        goto cleanup;
+    }
+
+    for (deviceIndex = 0; deviceIndex < deviceCount; ++deviceIndex) {
+        memset(&idProperties, 0, sizeof(idProperties));
+        idProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+        memset(&properties, 0, sizeof(properties));
+        properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        properties.pNext = &idProperties;
+        pGetPhysicalDeviceProperties2(pPhysicalDevices[deviceIndex], &properties);
+        if (properties.properties.apiVersion >= VKD3D_MIN_API_VERSION &&
+            idProperties.deviceLUIDValid &&
+            !memcmp(idProperties.deviceLUID, pAdapterLuid, sizeof(*pAdapterLuid))) {
+            physicalDevice = pPhysicalDevices[deviceIndex];
+            break;
+        }
+    }
+    if (!physicalDevice) {
+        goto cleanup;
+    }
+
+    memset(&createInfo, 0, sizeof(createInfo));
+    createInfo.minimum_feature_level = minimumFeatureLevel;
+    createInfo.instance = pInstance;
+    createInfo.vk_physical_device = physicalDevice;
+    createInfo.adapter_luid = *pAdapterLuid;
+    createInfo.independent = true;
+    status = vkd3d_create_device(&createInfo, riid, ppDevice);
+
+cleanup:
+    if (FAILED(status)) {
+        WARN("Adapter %08lx:%08lx: step=DDI-backend-device status=%#x.\n",
+                pAdapterLuid->HighPart, pAdapterLuid->LowPart, (UINT32)status);
+    }
+    free(pPhysicalDevices);
+    vkd3d_instance_decref(pInstance);
+    return status;
+}
+#endif
 
 static HRESULT STDMETHODCALLTYPE d3d12core_CreateDeviceFromFactory(
         IUnknown *adapter, D3D_FEATURE_LEVEL minimum_feature_level,
