@@ -153,6 +153,19 @@ QcdxCreateHeapAndResource(
                     goto failure;
                 }
             }
+            /* Flip swapchain backbuffers and shared RT textures omit D3D12DDI_HEAP_FLAG_PRIMARY. */
+            else if (hRuntimeResource.handle &&
+                     resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                     resourceDesc.DepthOrArraySize == 1 &&
+                     resourceDesc.MipLevels == 1 &&
+                     resourceDesc.SampleDesc.Count == 1 &&
+                     (resourceDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) {
+                status = QcdxCreatePresentSurface(pDevice, hRuntimeResource, &resourceDesc,
+                                                   &pResource->pSurface);
+                if (FAILED(status) && status != DXGI_ERROR_UNSUPPORTED) {
+                    goto failure;
+                }
+            }
 
             pResource->pHeap = pHeap;
             pHeap->pMappedResource = pResource->pResource;
