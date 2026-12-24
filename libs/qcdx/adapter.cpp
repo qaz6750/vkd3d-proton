@@ -136,7 +136,7 @@ QcdxCreateDevice(
     }
 
     pDevice = new (pArgs->hDrvDevice.pDrvPrivate) QcdxDevice{};
-    pDevice->hCommandTable = pAdapter->hCommandTable;
+    pDevice->pAdapter = pAdapter;
     QcdxTraceInitialization(pDevice, "backend-device-begin", pArgs->Interface,
                               pArgs->Version, pArgs->Flags, S_OK);
     status = Vkd3dCreateDeviceFromLuid(&pAdapter->luid, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device),

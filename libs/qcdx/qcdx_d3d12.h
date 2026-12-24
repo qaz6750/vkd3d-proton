@@ -17,7 +17,7 @@ struct QcdxAdapter
 struct QcdxDevice
 {
     ID3D12Device                                  *pDevice;
-    D3D12DDI_HRTTABLE                              hCommandTable;
+    QcdxAdapter                                   *pAdapter;
     D3DDDI_DEVICECALLBACKS                         kernelCallbacks;
     D3D12DDI_HRTDEVICE                             hRuntimeDevice;
     const D3D12DDI_CORELAYER_DEVICECALLBACKS_0022 *pCallbacks;

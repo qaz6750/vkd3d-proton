@@ -316,18 +316,26 @@ QcdxCreateCommandList(
     QcdxCommandList        *pList;
     ID3D12Device4          *pDevice4 = nullptr;
     D3D12_COMMAND_LIST_TYPE type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    D3D12DDI_HRTTABLE       hCommandTable = {};
     HRESULT                 status;
 
+    if (pDevice &&
+        pDevice->pAdapter) {
+        hCommandTable = pDevice->pAdapter->hCommandTable;
+    }
     if (!pDevice ||
         !pArgs ||
         !hList.pDrvPrivate ||
         !pDevice->pCallbacks->pfnSetCommandListDDITableCb ||
-        !pDevice->hCommandTable.handle) {
+        !hCommandTable.handle) {
         return E_INVALIDARG;
     }
 
     if (pArgs->Type == D3D12DDI_COMMAND_LIST_TYPE_BUNDLE) {
         type = D3D12_COMMAND_LIST_TYPE_BUNDLE;
+    }
+    else if (pArgs->QueueFlags & D3D12DDI_COMMAND_QUEUE_FLAG_3D) {
+        type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     }
     else if (pArgs->QueueFlags & D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE) {
         type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
@@ -353,7 +361,7 @@ QcdxCreateCommandList(
         return status;
     }
 
-    pDevice->pCallbacks->pfnSetCommandListDDITableCb(hRuntimeList, pDevice->hCommandTable);
+    pDevice->pCallbacks->pfnSetCommandListDDITableCb(hRuntimeList, hCommandTable);
     return S_OK;
 }
 
