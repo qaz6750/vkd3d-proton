@@ -301,17 +301,23 @@ QcdxCreateQueue(
         return E_INVALIDARG;
     }
 
-    switch (pArgs->QueueFlags) {
-    case D3D12DDI_COMMAND_QUEUE_FLAG_3D:
+    if (pArgs->QueueFlags & ~(D3D12DDI_COMMAND_QUEUE_FLAG_3D |
+                              D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE |
+                              D3D12DDI_COMMAND_QUEUE_FLAG_COPY |
+                              D3D12DDI_COMMAND_QUEUE_FLAG_PAGING)) {
+        return E_INVALIDARG;
+    }
+
+    if (pArgs->QueueFlags & D3D12DDI_COMMAND_QUEUE_FLAG_3D) {
         desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-        break;
-    case D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE:
+    }
+    else if (pArgs->QueueFlags & D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE) {
         desc.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
-        break;
-    case D3D12DDI_COMMAND_QUEUE_FLAG_COPY:
+    }
+    else if (pArgs->QueueFlags & (D3D12DDI_COMMAND_QUEUE_FLAG_COPY | D3D12DDI_COMMAND_QUEUE_FLAG_PAGING)) {
         desc.Type = D3D12_COMMAND_LIST_TYPE_COPY;
-        break;
-    default:
+    }
+    else {
         return E_INVALIDARG;
     }
 

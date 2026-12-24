@@ -163,8 +163,12 @@ QcdxQueryCaps(
     D3D12DDI_MEMORY_ARCHITECTURE_CAPS              memory = {};
     D3D12DDI_GPUVA_CAPS_0004                       gpuVa = {};
     D3D12DDI_ARCHITECTURE_INFO_DATA                architectureInfo = {};
-    D3D12DDI_TEXTURE_LAYOUT_CAPS_0026              layout = {};
-    HRESULT                                        status;
+    D3D12DDI_TEXTURE_LAYOUT_CAPS_0026                       layout = {};
+    D3D12DDI_ROW_MAJOR_LAYOUT_CAPS                          rowMajorLayout = {};
+    D3D12DDI_COMMAND_QUEUE_FLAGS                            falsePositives = D3D12DDI_COMMAND_QUEUE_FLAG_NONE;
+    D3D12DDICAPS_UMD_BASED_COMMAND_QUEUE_PRIORITY_DATA_0023 queuePriority = {};
+    const UINT                                             *pInfo;
+    HRESULT                                                 status;
 
     if (!pAdapter ||
         !pArgs ||
@@ -223,6 +227,36 @@ QcdxQueryCaps(
     case D3D12DDICAPS_TYPE_TEXTURE_LAYOUT1:
     case D3D12DDICAPS_TYPE_0022_TEXTURE_LAYOUT:
         return QcdxCopyCaps(pArgs, &layout, sizeof(layout));
+    case D3D12DDICAPS_TYPE_TEXTURE_LAYOUT_SETS:
+        if (pArgs->DataSize != sizeof(rowMajorLayout) ||
+            !pArgs->pInfo) {
+            return E_INVALIDARG;
+        }
+
+        pInfo = static_cast<const UINT *>(pArgs->pInfo);
+        if (pInfo[0] != D3D12DDI_TL_ROW_MAJOR ||
+            pInfo[1] > D3D12DDI_FUNCUNIT_COPY_DST) {
+            return DXGI_ERROR_UNSUPPORTED;
+        }
+
+        rowMajorLayout.SubCaps[0].MaxElementSize = 16;
+        rowMajorLayout.SubCaps[0].BaseOffsetAlignment = 256;
+        rowMajorLayout.SubCaps[0].PitchAlignment = 256;
+        rowMajorLayout.SubCaps[0].DepthPitchAlignment = 256;
+        rowMajorLayout.SubCaps[1] = rowMajorLayout.SubCaps[0];
+        return QcdxCopyCaps(pArgs, &rowMajorLayout, sizeof(rowMajorLayout));
+    case D3D12DDICAPS_TYPE_0022_CPU_PAGE_TABLE_FALSE_POSITIVES:
+        if (pArgs->DataSize != sizeof(falsePositives)) {
+            return E_INVALIDARG;
+        }
+
+        return QcdxCopyCaps(pArgs, &falsePositives, sizeof(falsePositives));
+    case D3D12DDICAPS_TYPE_0023_UMD_BASED_COMMAND_QUEUE_PRIORITY:
+        if (pArgs->DataSize != sizeof(queuePriority)) {
+            return E_INVALIDARG;
+        }
+
+        return QcdxCopyCaps(pArgs, &queuePriority, sizeof(queuePriority));
     default:
         return DXGI_ERROR_UNSUPPORTED;
     }
