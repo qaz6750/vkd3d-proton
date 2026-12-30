@@ -504,6 +504,10 @@ QcdxSetTopology(
 {
     QcdxCommandList *pList = static_cast<QcdxCommandList *>(hList.pDrvPrivate);
 
+    if (static_cast<D3D_PRIMITIVE_TOPOLOGY>(topology) == D3D_PRIMITIVE_TOPOLOGY_UNDEFINED) {
+        return;
+    }
+
     pList->pCommands->IASetPrimitiveTopology(static_cast<D3D_PRIMITIVE_TOPOLOGY>(topology));
 }
 
@@ -636,12 +640,35 @@ QcdxResourceBarriers(
     _In_reads_(count) const D3D12DDIARG_RESOURCE_BARRIER_0022 *pBarriers
     )
 {
-    QcdxCommandList       *pList = static_cast<QcdxCommandList *>(hList.pDrvPrivate);
-    D3D12_RESOURCE_BARRIER barrier = {};
-    QcdxResource          *pResource;
-    UINT                   index;
+    QcdxCommandList                    *pList = static_cast<QcdxCommandList *>(hList.pDrvPrivate);
+    D3D12_RESOURCE_BARRIER              stackBarriers[32];
+    std::vector<D3D12_RESOURCE_BARRIER> heapBarriers;
+    D3D12_RESOURCE_BARRIER             *pOutBarriers = stackBarriers;
+    QcdxResource                       *pResource;
+    UINT                                index;
+
+    if (!count) {
+        return;
+    }
+    if (!pBarriers) {
+        QcdxSetCommandError(pList, E_INVALIDARG);
+        return;
+    }
+
+    if (count > ARRAYSIZE(stackBarriers)) {
+        try {
+            heapBarriers.resize(count);
+        }
+        catch (const std::bad_alloc &) {
+            QcdxSetCommandError(pList, E_OUTOFMEMORY);
+            return;
+        }
+        pOutBarriers = heapBarriers.data();
+    }
 
     for (index = 0; index < count; ++index) {
+        D3D12_RESOURCE_BARRIER &barrier = pOutBarriers[index];
+
         barrier = {};
         barrier.Flags = static_cast<D3D12_RESOURCE_BARRIER_FLAGS>(
             pBarriers[index].Flags &
@@ -649,6 +676,11 @@ QcdxResourceBarriers(
         switch (pBarriers[index].Type) {
         case D3D12DDI_RESOURCE_BARRIER_TYPE_TRANSITION:
             pResource = static_cast<QcdxResource *>(pBarriers[index].Transition.hResource.pDrvPrivate);
+            if (!pResource) {
+                QcdxSetCommandError(pList, E_INVALIDARG);
+                return;
+            }
+
             barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
             barrier.Transition.pResource = pResource->pResource;
             barrier.Transition.Subresource = pBarriers[index].Transition.Subresource;
@@ -670,9 +702,9 @@ QcdxResourceBarriers(
             QcdxSetCommandError(pList, E_INVALIDARG);
             return;
         }
-
-        pList->pCommands->ResourceBarrier(1, &barrier);
     }
+
+    pList->pCommands->ResourceBarrier(count, pOutBarriers);
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -800,6 +832,27 @@ QcdxCopyTextureRegion(
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
+static VOID
+QcdxCopyRootSignature(
+    _Out_ QcdxRootSignature          *pDestination,
+    _In_opt_ const QcdxRootSignature *pSource
+    )
+{
+    if (!pSource) {
+        pDestination->pSignature = nullptr;
+        pDestination->parameterCount = 0;
+        return;
+    }
+
+    pDestination->pSignature = pSource->pSignature;
+    pDestination->parameterCount = pSource->parameterCount;
+    if (pSource->parameterCount) {
+        std::memcpy(pDestination->parameters, pSource->parameters,
+                    SIZE_T(pSource->parameterCount) * sizeof(pSource->parameters[0]));
+    }
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
 static VOID APIENTRY
 QcdxSetGraphicsRootSignature(
     _In_ D3D12DDI_HCOMMANDLIST   hList,
@@ -809,7 +862,7 @@ QcdxSetGraphicsRootSignature(
     QcdxCommandList   *pList = static_cast<QcdxCommandList *>(hList.pDrvPrivate);
     QcdxRootSignature *pSignature = static_cast<QcdxRootSignature *>(hSignature.pDrvPrivate);
 
-    pList->graphicsRoot = pSignature ? *pSignature : QcdxRootSignature{};
+    QcdxCopyRootSignature(&pList->graphicsRoot, pSignature);
     pList->pCommands->SetGraphicsRootSignature(pSignature ? pSignature->pSignature : nullptr);
 }
 
@@ -823,7 +876,7 @@ QcdxSetComputeRootSignature(
     QcdxCommandList   *pList = static_cast<QcdxCommandList *>(hList.pDrvPrivate);
     QcdxRootSignature *pSignature = static_cast<QcdxRootSignature *>(hSignature.pDrvPrivate);
 
-    pList->computeRoot = pSignature ? *pSignature : QcdxRootSignature{};
+    QcdxCopyRootSignature(&pList->computeRoot, pSignature);
     pList->pCommands->SetComputeRootSignature(pSignature ? pSignature->pSignature : nullptr);
 }
 

@@ -492,21 +492,29 @@ QcdxCopyDescriptors(
     )
 {
     QcdxDevice                              *pDevice = static_cast<QcdxDevice *>(hDevice.pDrvPrivate);
+    D3D12_CPU_DESCRIPTOR_HANDLE              destinationStack[32];
+    D3D12_CPU_DESCRIPTOR_HANDLE              sourceStack[32];
     std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> destinations;
     std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> sources;
+    D3D12_CPU_DESCRIPTOR_HANDLE             *pDstHandles = destinationStack;
+    D3D12_CPU_DESCRIPTOR_HANDLE             *pSrcHandles = sourceStack;
     UINT                                     index;
 
     if ((destinationCount && !pDestinations) ||
-        (sourceCount && !pSources) ||
-        destinationCount > destinations.max_size() ||
-        sourceCount > sources.max_size()) {
+        (sourceCount && !pSources)) {
         pDevice->pCallbacks->pfnSetErrorCb(pDevice->hRuntimeDevice, E_INVALIDARG);
         return;
     }
 
     try {
-        destinations.resize(destinationCount);
-        sources.resize(sourceCount);
+        if (destinationCount > ARRAYSIZE(destinationStack)) {
+            destinations.resize(destinationCount);
+            pDstHandles = destinations.data();
+        }
+        if (sourceCount > ARRAYSIZE(sourceStack)) {
+            sources.resize(sourceCount);
+            pSrcHandles = sources.data();
+        }
     }
     catch (const std::bad_alloc &) {
         pDevice->pCallbacks->pfnSetErrorCb(pDevice->hRuntimeDevice, E_OUTOFMEMORY);
@@ -514,14 +522,14 @@ QcdxCopyDescriptors(
     }
 
     for (index = 0; index < destinationCount; ++index) {
-        destinations[index].ptr = pDestinations[index].ptr;
+        pDstHandles[index].ptr = pDestinations[index].ptr;
     }
     for (index = 0; index < sourceCount; ++index) {
-        sources[index].ptr = pSources[index].ptr;
+        pSrcHandles[index].ptr = pSources[index].ptr;
     }
 
-    pDevice->pDevice->CopyDescriptors(destinationCount, destinations.data(), pDestinationSizes, sourceCount,
-                                      sources.data(), pSourceSizes,
+    pDevice->pDevice->CopyDescriptors(destinationCount, pDstHandles, pDestinationSizes, sourceCount,
+                                      pSrcHandles, pSourceSizes,
                                       static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(type));
 }
 

@@ -2,19 +2,46 @@
 #include "qcdx_d3d12.h"
 #include <cstring>
 #include <new>
+#include <vector>
+
+struct QcdxPresentSlot
+{
+    ID3D12CommandAllocator           *pAllocator;
+    ID3D12GraphicsCommandList        *pCommands;
+    ID3D12Resource                   *pReadback;
+    ID3D12Resource                   *pCachedSource;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
+    UINT64                            bytes;
+
+    ~QcdxPresentSlot()
+    {
+        if (pCommands) {
+            pCommands->Release();
+        }
+        if (pAllocator) {
+            pAllocator->Release();
+        }
+        if (pReadback) {
+            pReadback->Release();
+        }
+    }
+};
 
 struct QcdxPresentSurface
 {
-    QcdxDevice   *pDevice;
-    HANDLE        hResource;
-    D3DKMT_HANDLE hAllocation;
-    qcdx_alloc    layout;
+    QcdxDevice                                    *pDevice;
+    HANDLE                                         hResource;
+    D3DKMT_HANDLE                                  hAllocation;
+    qcdx_alloc                                     layout;
+    SRWLOCK                                        slotLock;
+    std::vector<std::unique_ptr<QcdxPresentSlot>>  freeSlots;
 
     ~QcdxPresentSurface()
     {
         D3D12DDICB_DEALLOCATE_0022 deallocate = {};
         HRESULT                   status;
 
+        freeSlots.clear();
         if (hAllocation && hResource) {
             deallocate.hResource = hResource;
             deallocate.Flags = D3D12DDI_DEALLOCATE_FLAGS_0022_NONE;
@@ -42,13 +69,10 @@ struct QcdxPresentSource
 struct QcdxPresentTransfer
 {
     std::shared_ptr<QcdxPresentSource> pSource;
-    ID3D12CommandAllocator           *pAllocator;
-    ID3D12GraphicsCommandList        *pCommands;
-    ID3D12Resource                   *pReadback;
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
-    UINT64                            bytes;
-    VOID                             *pDisplayPixels;
-    BOOL                              locked;
+    std::unique_ptr<QcdxPresentSlot>   pSlot;
+    VOID                              *pDisplayPixels;
+    BOOL                               locked;
+    BOOL                               reusable;
 
     ~QcdxPresentTransfer()
     {
@@ -64,14 +88,18 @@ struct QcdxPresentTransfer
                 QcdxLogFailure(this, "present-allocation-unlock", status);
             }
         }
-        if (pCommands) {
-            pCommands->Release();
-        }
-        if (pAllocator) {
-            pAllocator->Release();
-        }
-        if (pReadback) {
-            pReadback->Release();
+        if (reusable && pSlot && pSource && pSource->pSurface) {
+            QcdxPresentSurface *pSurface = pSource->pSurface.get();
+
+            AcquireSRWLockExclusive(&pSurface->slotLock);
+            if (pSurface->freeSlots.size() < 4) {
+                try {
+                    pSurface->freeSlots.push_back(std::move(pSlot));
+                }
+                catch (const std::bad_alloc &) {
+                }
+            }
+            ReleaseSRWLockExclusive(&pSurface->slotLock);
         }
     }
 };
@@ -231,15 +259,20 @@ QcdxPreparePresentTransfer(
 {
     std::shared_ptr<QcdxPresentSource>   source = QcdxGetPresentSource(hList);
     std::shared_ptr<QcdxPresentTransfer> transfer;
-    ID3D12Device                       *pDevice;
-    D3D12_RESOURCE_DESC                 sourceDesc;
-    D3D12_RESOURCE_DESC                 readbackDesc = {};
-    D3D12_HEAP_PROPERTIES               properties = {};
-    D3D12_RESOURCE_BARRIER              barrier = {};
-    D3D12_TEXTURE_COPY_LOCATION         destination = {};
-    D3D12_TEXTURE_COPY_LOCATION         from = {};
-    D3DDDICB_LOCK2                      lock = {};
-    HRESULT                             status;
+    std::unique_ptr<QcdxPresentSlot>     slot;
+    QcdxPresentSurface                  *pSurface;
+    ID3D12Device                        *pDevice;
+    D3D12_RESOURCE_DESC                  sourceDesc;
+    D3D12_RESOURCE_DESC                  readbackDesc = {};
+    D3D12_HEAP_PROPERTIES                properties = {};
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT   footprint = {};
+    UINT64                               bytes = 0;
+    D3D12_RESOURCE_BARRIER               barrier = {};
+    D3D12_TEXTURE_COPY_LOCATION          destination = {};
+    D3D12_TEXTURE_COPY_LOCATION          from = {};
+    D3DDDICB_LOCK2                       lock = {};
+    BOOL                                 needRecord = FALSE;
+    HRESULT                              status;
 
     *ppCommands = nullptr;
     pTransfer->reset();
@@ -255,60 +288,103 @@ QcdxPreparePresentTransfer(
     }
 
     transfer->pSource = source;
-    pDevice = source->pSurface->pDevice->pDevice;
+    pSurface = source->pSurface.get();
+    pDevice = pSurface->pDevice->pDevice;
     sourceDesc = source->pResource->GetDesc();
-    pDevice->GetCopyableFootprints(&sourceDesc, 0, 1, 0, &transfer->footprint, nullptr, nullptr,
-                                    &transfer->bytes);
-    properties.Type = D3D12_HEAP_TYPE_READBACK;
-    readbackDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    readbackDesc.Width = transfer->bytes;
-    readbackDesc.Height = 1;
-    readbackDesc.DepthOrArraySize = 1;
-    readbackDesc.MipLevels = 1;
-    readbackDesc.SampleDesc.Count = 1;
-    readbackDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    status = pDevice->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &readbackDesc,
-                                               D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                               IID_PPV_ARGS(&transfer->pReadback));
-    if (FAILED(status)) {
-        return status;
+    pDevice->GetCopyableFootprints(&sourceDesc, 0, 1, 0, &footprint, nullptr, nullptr, &bytes);
+
+    AcquireSRWLockExclusive(&pSurface->slotLock);
+    if (!pSurface->freeSlots.empty()) {
+        slot = std::move(pSurface->freeSlots.back());
+        pSurface->freeSlots.pop_back();
+    }
+    ReleaseSRWLockExclusive(&pSurface->slotLock);
+
+    if (slot && slot->bytes != bytes) {
+        slot.reset();
     }
 
-    status = pDevice->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
-                                              IID_PPV_ARGS(&transfer->pAllocator));
-    if (FAILED(status)) {
-        return status;
+    if (!slot) {
+        try {
+            slot = std::make_unique<QcdxPresentSlot>();
+        }
+        catch (const std::bad_alloc &) {
+            return E_OUTOFMEMORY;
+        }
+
+        slot->footprint = footprint;
+        slot->bytes = bytes;
+        properties.Type = D3D12_HEAP_TYPE_READBACK;
+        readbackDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        readbackDesc.Width = bytes;
+        readbackDesc.Height = 1;
+        readbackDesc.DepthOrArraySize = 1;
+        readbackDesc.MipLevels = 1;
+        readbackDesc.SampleDesc.Count = 1;
+        readbackDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        status = pDevice->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &readbackDesc,
+                                                   D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                   IID_PPV_ARGS(&slot->pReadback));
+        if (FAILED(status)) {
+            return status;
+        }
+
+        status = pDevice->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                  IID_PPV_ARGS(&slot->pAllocator));
+        if (FAILED(status)) {
+            return status;
+        }
+
+        status = pDevice->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot->pAllocator, nullptr,
+                                             IID_PPV_ARGS(&slot->pCommands));
+        if (FAILED(status)) {
+            return status;
+        }
+
+        needRecord = TRUE;
+    }
+    else if (slot->pCachedSource != source->pResource) {
+        status = slot->pAllocator->Reset();
+        if (FAILED(status)) {
+            return status;
+        }
+
+        status = slot->pCommands->Reset(slot->pAllocator, nullptr);
+        if (FAILED(status)) {
+            return status;
+        }
+
+        slot->footprint = footprint;
+        needRecord = TRUE;
     }
 
-    status = pDevice->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, transfer->pAllocator, nullptr,
-                                         IID_PPV_ARGS(&transfer->pCommands));
-    if (FAILED(status)) {
-        return status;
-    }
+    if (needRecord) {
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = source->pResource;
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        slot->pCommands->ResourceBarrier(1, &barrier);
+        destination.pResource = slot->pReadback;
+        destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        destination.PlacedFootprint = slot->footprint;
+        from.pResource = source->pResource;
+        from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        slot->pCommands->CopyTextureRegion(&destination, 0, 0, 0, &from, nullptr);
+        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        slot->pCommands->ResourceBarrier(1, &barrier);
+        status = slot->pCommands->Close();
+        if (FAILED(status)) {
+            return status;
+        }
 
-    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    barrier.Transition.pResource = source->pResource;
-    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
-    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-    transfer->pCommands->ResourceBarrier(1, &barrier);
-    destination.pResource = transfer->pReadback;
-    destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    destination.PlacedFootprint = transfer->footprint;
-    from.pResource = source->pResource;
-    from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    transfer->pCommands->CopyTextureRegion(&destination, 0, 0, 0, &from, nullptr);
-    std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-    transfer->pCommands->ResourceBarrier(1, &barrier);
-    status = transfer->pCommands->Close();
-    if (FAILED(status)) {
-        return status;
+        slot->pCachedSource = source->pResource;
     }
 
     /* Lock before adding this job's context wait, which also orders the primary. */
-    lock.hAllocation = source->pSurface->hAllocation;
-    status = source->pSurface->pDevice->kernelCallbacks.pfnLock2Cb(
-        source->pSurface->pDevice->hRuntimeDevice.handle, &lock);
+    lock.hAllocation = pSurface->hAllocation;
+    status = pSurface->pDevice->kernelCallbacks.pfnLock2Cb(
+        pSurface->pDevice->hRuntimeDevice.handle, &lock);
     if (FAILED(status)) {
         return status;
     }
@@ -319,7 +395,8 @@ QcdxPreparePresentTransfer(
         return E_FAIL;
     }
 
-    *ppCommands = transfer->pCommands;
+    transfer->pSlot = std::move(slot);
+    *ppCommands = transfer->pSlot->pCommands;
     *pTransfer = std::move(transfer);
     return S_OK;
 }
@@ -331,36 +408,49 @@ QcdxPublishPresentTransfer(
     )
 {
     QcdxPresentTransfer *pTransferData = pTransfer->get();
+    QcdxPresentSlot     *pSlot = pTransferData->pSlot.get();
     QcdxPresentSurface  *pSurface = pTransferData->pSource->pSurface.get();
     QcdxDevice          *pDevice = pSurface->pDevice;
     D3DDDICB_UNLOCK2     unlock = {};
-    D3D12_RANGE         readRange = {0, static_cast<SIZE_T>(pTransferData->bytes)};
-    D3D12_RANGE         writtenRange = {};
+    D3D12_RANGE          readRange = {0, static_cast<SIZE_T>(pSlot->bytes)};
+    D3D12_RANGE          writtenRange = {};
     VOID                *pPixels = nullptr;
     UINT32               row;
     UINT32               rowBytes;
+    SIZE_T               totalBytes;
     HRESULT              status;
 
-    status = pTransferData->pReadback->Map(0, &readRange, &pPixels);
+    status = pSlot->pReadback->Map(0, &readRange, &pPixels);
     if (FAILED(status)) {
         return status;
     }
 
     rowBytes = pSurface->layout.width * (pSurface->layout.format == 113 ? 8 : 4);
-    for (row = 0; row < pSurface->layout.height; ++row) {
-        std::memcpy(static_cast<BYTE *>(pTransferData->pDisplayPixels) + SIZE_T(row) * pSurface->layout.pitch,
-                    static_cast<const BYTE *>(pPixels) + pTransferData->footprint.Offset +
-                        SIZE_T(row) * pTransferData->footprint.Footprint.RowPitch,
-                    rowBytes);
+    totalBytes = SIZE_T(pSurface->layout.pitch) * pSurface->layout.height;
+    if (pSurface->layout.pitch == pSlot->footprint.Footprint.RowPitch &&
+        totalBytes <= pSurface->layout.size &&
+        pSlot->footprint.Offset + totalBytes <= pSlot->bytes) {
+        std::memcpy(pTransferData->pDisplayPixels,
+                    static_cast<const BYTE *>(pPixels) + pSlot->footprint.Offset,
+                    totalBytes);
+    }
+    else {
+        for (row = 0; row < pSurface->layout.height; ++row) {
+            std::memcpy(static_cast<BYTE *>(pTransferData->pDisplayPixels) + SIZE_T(row) * pSurface->layout.pitch,
+                        static_cast<const BYTE *>(pPixels) + pSlot->footprint.Offset +
+                            SIZE_T(row) * pSlot->footprint.Footprint.RowPitch,
+                        rowBytes);
+        }
     }
 
     MemoryBarrier();
-    pTransferData->pReadback->Unmap(0, &writtenRange);
+    pSlot->pReadback->Unmap(0, &writtenRange);
     unlock.hAllocation = pSurface->hAllocation;
     status = pDevice->kernelCallbacks.pfnUnlock2Cb(pDevice->hRuntimeDevice.handle, &unlock);
     if (SUCCEEDED(status)) {
         pTransferData->locked = FALSE;
         pTransferData->pDisplayPixels = nullptr;
+        pTransferData->reusable = TRUE;
     }
 
     return status;

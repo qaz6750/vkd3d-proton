@@ -38,16 +38,21 @@ struct QcdxQueue
     ID3D12Fence             *pAdmissionFence;
     HANDLE                   hCompletion;
     HANDLE                   hContext;
-    HANDLE                   hWorker;
-    HANDLE                   hWake;
+    HANDLE                   hAdmissionWorker;
+    HANDLE                   hCompletionWorker;
+    HANDLE                   hAdmissionWake;
+    HANDLE                   hCompletionWake;
     HANDLE                   hStop;
     D3DKMT_HANDLE            hRuntimeFence;
     D3D12DDI_HRTCOMMANDQUEUE hRuntimeQueue;
     std::mutex               submitMutex;
     SRWLOCK                  lock;
-    QcdxQueueJob            *pHead;
-    QcdxQueueJob            *pTail;
+    QcdxQueueJob            *pAdmissionHead;
+    QcdxQueueJob            *pAdmissionTail;
+    QcdxQueueJob            *pCompletionHead;
+    QcdxQueueJob            *pCompletionTail;
     QcdxQueueJob            *pRetired;
+    std::vector<HANDLE>      freeEvents;
     UINT64                   submitted;
     volatile LONG            failed;
 };
@@ -97,37 +102,81 @@ QcdxRetainFailedQueueJob(
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
-static HRESULT
-QcdxExecuteQueueJob(
+static VOID
+QcdxRecycleAdmissionEvent(
     _In_ QcdxQueue    *pQueue,
     _In_ QcdxQueueJob *pJob
     )
 {
-    HANDLE  handles[2] = {pQueue->hStop, pJob->hAdmission};
+    HANDLE hEvent = pJob->hAdmission;
+
+    if (!hEvent) {
+        return;
+    }
+
+    pJob->hAdmission = nullptr;
+    ResetEvent(hEvent);
+    AcquireSRWLockExclusive(&pQueue->lock);
+    if (pQueue->freeEvents.size() < 16) {
+        try {
+            pQueue->freeEvents.push_back(hEvent);
+            hEvent = nullptr;
+        }
+        catch (const std::bad_alloc &) {
+        }
+    }
+    ReleaseSRWLockExclusive(&pQueue->lock);
+    if (hEvent) {
+        CloseHandle(hEvent);
+    }
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static HANDLE
+QcdxAcquireAdmissionEvent(
+    _In_ QcdxQueue *pQueue
+    )
+{
+    HANDLE hEvent = nullptr;
+
+    AcquireSRWLockExclusive(&pQueue->lock);
+    if (!pQueue->freeEvents.empty()) {
+        hEvent = pQueue->freeEvents.back();
+        pQueue->freeEvents.pop_back();
+    }
+    ReleaseSRWLockExclusive(&pQueue->lock);
+    if (hEvent) {
+        return hEvent;
+    }
+
+    return CreateEventW(nullptr, FALSE, FALSE, nullptr);
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static HRESULT
+QcdxCompleteQueueJob(
+    _In_ QcdxQueue    *pQueue,
+    _In_ QcdxQueueJob *pJob
+    )
+{
+    HANDLE  handles[2] = {pQueue->hStop, pQueue->hCompletion};
     DWORD   waitResult;
     HRESULT status;
 
-    waitResult = WaitForMultipleObjects(ARRAYSIZE(handles), handles, FALSE, INFINITE);
-    if (waitResult != WAIT_OBJECT_0 + 1) {
-        status = waitResult == WAIT_FAILED ? HRESULT_FROM_WIN32(GetLastError()) : DXGI_ERROR_DEVICE_REMOVED;
-        QcdxReportQueueError(pQueue, status, "admission-wait");
-    }
+    if (pQueue->pFence->GetCompletedValue() < pJob->value) {
+        status = pQueue->pFence->SetEventOnCompletion(pJob->value, pQueue->hCompletion);
+        if (FAILED(status)) {
+            return status;
+        }
 
-    /* ExecuteCommandLists already captured the recording on the submitting thread. */
-    status = pQueue->pAdmissionFence->Signal(pJob->value);
-    if (FAILED(status)) {
-        return status;
-    }
-
-    status = pQueue->pFence->SetEventOnCompletion(pJob->value, pQueue->hCompletion);
-    if (FAILED(status)) {
-        return status;
-    }
-
-    /* Keep backend completion separate from the runtime's context fence. */
-    waitResult = WaitForSingleObject(pQueue->hCompletion, 10000);
-    if (waitResult != WAIT_OBJECT_0) {
-        return waitResult == WAIT_TIMEOUT ? DXGI_ERROR_DEVICE_HUNG : HRESULT_FROM_WIN32(GetLastError());
+        /* Keep backend completion separate from the runtime's context fence. */
+        waitResult = WaitForMultipleObjects(ARRAYSIZE(handles), handles, FALSE, 30000);
+        if (waitResult != WAIT_OBJECT_0 + 1) {
+            if (waitResult == WAIT_OBJECT_0) {
+                return DXGI_ERROR_DEVICE_REMOVED;
+            }
+            return waitResult == WAIT_TIMEOUT ? DXGI_ERROR_DEVICE_HUNG : HRESULT_FROM_WIN32(GetLastError());
+        }
     }
 
     status = pQueue->pDevice->pDevice->GetDeviceRemovedReason();
@@ -147,24 +196,99 @@ QcdxExecuteQueueJob(
 
 _IRQL_requires_(PASSIVE_LEVEL)
 static DWORD WINAPI
-QcdxQueueWorker(
+QcdxAdmissionWorker(
     _In_ VOID *pContext
     )
 {
     QcdxQueue    *pQueue = static_cast<QcdxQueue *>(pContext);
     QcdxQueueJob *pJob;
-    HANDLE        handles[2] = {pQueue->hStop, pQueue->hWake};
+    HANDLE        wakeHandles[2] = {pQueue->hStop, pQueue->hAdmissionWake};
+    HANDLE        admissionHandles[2] = {pQueue->hStop, nullptr};
+    HRESULT       status;
+    DWORD         waitResult;
+
+    for (;;) {
+        AcquireSRWLockExclusive(&pQueue->lock);
+        pJob = pQueue->pAdmissionHead;
+        if (pJob) {
+            pQueue->pAdmissionHead = pJob->pNext;
+            pJob->pNext = nullptr;
+            if (!pQueue->pAdmissionHead) {
+                pQueue->pAdmissionTail = nullptr;
+            }
+        }
+        ReleaseSRWLockExclusive(&pQueue->lock);
+
+        if (!pJob) {
+            waitResult = WaitForMultipleObjects(ARRAYSIZE(wakeHandles), wakeHandles, FALSE, INFINITE);
+            if (waitResult == WAIT_OBJECT_0) {
+                return 0;
+            }
+            if (waitResult == WAIT_FAILED) {
+                QcdxReportQueueError(pQueue, HRESULT_FROM_WIN32(GetLastError()), "admission-worker-wait");
+                return 1;
+            }
+
+            continue;
+        }
+
+        admissionHandles[1] = pJob->hAdmission;
+        waitResult = WaitForMultipleObjects(ARRAYSIZE(admissionHandles), admissionHandles, FALSE, INFINITE);
+        if (waitResult != WAIT_OBJECT_0 + 1) {
+            /* Unblock the backend wait so teardown can drain cleanly. */
+            pQueue->pAdmissionFence->Signal(pJob->value);
+            if (waitResult == WAIT_OBJECT_0) {
+                QcdxRetainFailedQueueJob(pQueue, pJob);
+                return 0;
+            }
+
+            status = HRESULT_FROM_WIN32(GetLastError());
+            QcdxReportQueueError(pQueue, status, "admission-wait");
+        }
+        else {
+            status = pQueue->pAdmissionFence->Signal(pJob->value);
+            if (FAILED(status)) {
+                QcdxReportQueueError(pQueue, status, "admission-signal");
+            }
+        }
+
+        QcdxRecycleAdmissionEvent(pQueue, pJob);
+
+        /* Hand off to completion worker immediately so subsequent jobs can pipeline on the GPU. */
+        AcquireSRWLockExclusive(&pQueue->lock);
+        if (pQueue->pCompletionTail) {
+            pQueue->pCompletionTail->pNext = pJob;
+        }
+        else {
+            pQueue->pCompletionHead = pJob;
+        }
+        pQueue->pCompletionTail = pJob;
+        ReleaseSRWLockExclusive(&pQueue->lock);
+        SetEvent(pQueue->hCompletionWake);
+    }
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static DWORD WINAPI
+QcdxCompletionWorker(
+    _In_ VOID *pContext
+    )
+{
+    QcdxQueue    *pQueue = static_cast<QcdxQueue *>(pContext);
+    QcdxQueueJob *pJob;
+    HANDLE        handles[2] = {pQueue->hStop, pQueue->hCompletionWake};
     HRESULT       status;
     DWORD         waitResult;
     UINT64        completionValue;
 
     for (;;) {
         AcquireSRWLockExclusive(&pQueue->lock);
-        pJob = pQueue->pHead;
+        pJob = pQueue->pCompletionHead;
         if (pJob) {
-            pQueue->pHead = pJob->pNext;
-            if (!pQueue->pHead) {
-                pQueue->pTail = nullptr;
+            pQueue->pCompletionHead = pJob->pNext;
+            pJob->pNext = nullptr;
+            if (!pQueue->pCompletionHead) {
+                pQueue->pCompletionTail = nullptr;
             }
         }
         ReleaseSRWLockExclusive(&pQueue->lock);
@@ -175,7 +299,7 @@ QcdxQueueWorker(
                 return 0;
             }
             if (waitResult == WAIT_FAILED) {
-                QcdxReportQueueError(pQueue, HRESULT_FROM_WIN32(GetLastError()), "worker-wait");
+                QcdxReportQueueError(pQueue, HRESULT_FROM_WIN32(GetLastError()), "completion-worker-wait");
                 return 1;
             }
 
@@ -183,9 +307,11 @@ QcdxQueueWorker(
         }
 
         completionValue = pJob->value;
-        status = QcdxExecuteQueueJob(pQueue, pJob);
+        status = QcdxCompleteQueueJob(pQueue, pJob);
         if (FAILED(status)) {
-            QcdxReportQueueError(pQueue, status, "backend-execute");
+            if (WaitForSingleObject(pQueue->hStop, 0) != WAIT_OBJECT_0) {
+                QcdxReportQueueError(pQueue, status, "backend-execute");
+            }
             QcdxRetainFailedQueueJob(pQueue, pJob);
         }
         else {
@@ -223,11 +349,25 @@ QcdxReleaseQueue(
     HRESULT                               status;
     QcdxQueueJob                          *pJob;
 
-    if (pQueue->hWorker) {
+    if (pQueue->hStop) {
         SetEvent(pQueue->hStop);
-        SetEvent(pQueue->hWake);
-        WaitForSingleObject(pQueue->hWorker, INFINITE);
-        CloseHandle(pQueue->hWorker);
+    }
+    if (pQueue->hAdmissionWake) {
+        SetEvent(pQueue->hAdmissionWake);
+    }
+    if (pQueue->hCompletionWake) {
+        SetEvent(pQueue->hCompletionWake);
+    }
+    if (pQueue->hAdmissionWorker) {
+        WaitForSingleObject(pQueue->hAdmissionWorker, INFINITE);
+        CloseHandle(pQueue->hAdmissionWorker);
+    }
+    if (pQueue->pAdmissionFence && pQueue->submitted) {
+        pQueue->pAdmissionFence->Signal(pQueue->submitted);
+    }
+    if (pQueue->hCompletionWorker) {
+        WaitForSingleObject(pQueue->hCompletionWorker, INFINITE);
+        CloseHandle(pQueue->hCompletionWorker);
     }
 
     if (pQueue->hContext) {
@@ -248,13 +388,32 @@ QcdxReleaseQueue(
     if (pQueue->pQueue) {
         pQueue->pQueue->Release();
     }
+    while (pQueue->pAdmissionHead) {
+        pJob = pQueue->pAdmissionHead;
+        pQueue->pAdmissionHead = pJob->pNext;
+        delete pJob;
+    }
+    while (pQueue->pCompletionHead) {
+        pJob = pQueue->pCompletionHead;
+        pQueue->pCompletionHead = pJob->pNext;
+        delete pJob;
+    }
     while (pQueue->pRetired) {
         pJob = pQueue->pRetired;
         pQueue->pRetired = pJob->pNext;
         delete pJob;
     }
-    if (pQueue->hWake) {
-        CloseHandle(pQueue->hWake);
+    for (HANDLE hEvent : pQueue->freeEvents) {
+        if (hEvent) {
+            CloseHandle(hEvent);
+        }
+    }
+    pQueue->freeEvents.clear();
+    if (pQueue->hAdmissionWake) {
+        CloseHandle(pQueue->hAdmissionWake);
+    }
+    if (pQueue->hCompletionWake) {
+        CloseHandle(pQueue->hCompletionWake);
     }
     if (pQueue->hStop) {
         CloseHandle(pQueue->hStop);
@@ -361,8 +520,14 @@ QcdxCreateQueue(
     }
 
     pQueue->hRuntimeFence = runtimeFence.hSyncObject;
-    pQueue->hWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!pQueue->hWake) {
+    pQueue->hAdmissionWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!pQueue->hAdmissionWake) {
+        status = HRESULT_FROM_WIN32(GetLastError());
+        goto failure;
+    }
+
+    pQueue->hCompletionWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!pQueue->hCompletionWake) {
         status = HRESULT_FROM_WIN32(GetLastError());
         goto failure;
     }
@@ -373,8 +538,14 @@ QcdxCreateQueue(
         goto failure;
     }
 
-    pQueue->hWorker = CreateThread(nullptr, 0, QcdxQueueWorker, pQueue, 0, nullptr);
-    if (!pQueue->hWorker) {
+    pQueue->hCompletionWorker = CreateThread(nullptr, 0, QcdxCompletionWorker, pQueue, 0, nullptr);
+    if (!pQueue->hCompletionWorker) {
+        status = HRESULT_FROM_WIN32(GetLastError());
+        goto failure;
+    }
+
+    pQueue->hAdmissionWorker = CreateThread(nullptr, 0, QcdxAdmissionWorker, pQueue, 0, nullptr);
+    if (!pQueue->hAdmissionWorker) {
         status = HRESULT_FROM_WIN32(GetLastError());
         goto failure;
     }
@@ -471,7 +642,7 @@ QcdxExecuteCommandLists(
     }
 
     pStep = "submit-admission-event";
-    pJob->hAdmission = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    pJob->hAdmission = QcdxAcquireAdmissionEvent(pQueue);
     if (!pJob->hAdmission) {
         status = HRESULT_FROM_WIN32(GetLastError());
         goto failure;
@@ -520,15 +691,15 @@ QcdxExecuteCommandLists(
     }
 
     AcquireSRWLockExclusive(&pQueue->lock);
-    if (pQueue->pTail) {
-        pQueue->pTail->pNext = pJob;
+    if (pQueue->pAdmissionTail) {
+        pQueue->pAdmissionTail->pNext = pJob;
     }
     else {
-        pQueue->pHead = pJob;
+        pQueue->pAdmissionHead = pJob;
     }
-    pQueue->pTail = pJob;
+    pQueue->pAdmissionTail = pJob;
     ReleaseSRWLockExclusive(&pQueue->lock);
-    SetEvent(pQueue->hWake);
+    SetEvent(pQueue->hAdmissionWake);
     return;
 
 failure:
