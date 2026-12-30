@@ -126,6 +126,8 @@ QcdxCreateRenderTargetView(
         resourceDesc = pResource->pResource->GetDesc();
     }
 
+    const BOOL singleSlice = !pResource || resourceDesc.DepthOrArraySize <= 1;
+
     switch (pArgs->ResourceDimension) {
     case D3D12DDI_RD_BUFFER:
         desc.ViewDimension = D3D12_RTV_DIMENSION_BUFFER;
@@ -133,16 +135,35 @@ QcdxCreateRenderTargetView(
         desc.Buffer.NumElements = pArgs->Buffer.NumElements;
         break;
     case D3D12DDI_RD_TEXTURE1D:
-        desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1DARRAY;
-        desc.Texture1DArray.MipSlice = pArgs->Tex1D.MipSlice;
-        desc.Texture1DArray.FirstArraySlice = pArgs->Tex1D.FirstArraySlice;
-        desc.Texture1DArray.ArraySize = pArgs->Tex1D.ArraySize;
+        if (singleSlice && pArgs->Tex1D.FirstArraySlice == 0 &&
+            (pArgs->Tex1D.ArraySize <= 1 || pArgs->Tex1D.ArraySize == ~0u)) {
+            desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1D;
+            desc.Texture1D.MipSlice = pArgs->Tex1D.MipSlice;
+        }
+        else {
+            desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1DARRAY;
+            desc.Texture1DArray.MipSlice = pArgs->Tex1D.MipSlice;
+            desc.Texture1DArray.FirstArraySlice = pArgs->Tex1D.FirstArraySlice;
+            desc.Texture1DArray.ArraySize = pArgs->Tex1D.ArraySize;
+        }
         break;
     case D3D12DDI_RD_TEXTURE2D:
         if (resourceDesc.SampleDesc.Count > 1) {
-            desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY;
-            desc.Texture2DMSArray.FirstArraySlice = pArgs->Tex2D.FirstArraySlice;
-            desc.Texture2DMSArray.ArraySize = pArgs->Tex2D.ArraySize;
+            if (singleSlice && pArgs->Tex2D.FirstArraySlice == 0 &&
+                (pArgs->Tex2D.ArraySize <= 1 || pArgs->Tex2D.ArraySize == ~0u)) {
+                desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMS;
+            }
+            else {
+                desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY;
+                desc.Texture2DMSArray.FirstArraySlice = pArgs->Tex2D.FirstArraySlice;
+                desc.Texture2DMSArray.ArraySize = pArgs->Tex2D.ArraySize;
+            }
+        }
+        else if (singleSlice && pArgs->Tex2D.FirstArraySlice == 0 &&
+                 (pArgs->Tex2D.ArraySize <= 1 || pArgs->Tex2D.ArraySize == ~0u)) {
+            desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+            desc.Texture2D.MipSlice = pArgs->Tex2D.MipSlice;
+            desc.Texture2D.PlaneSlice = pArgs->Tex2D.PlaneSlice;
         }
         else {
             desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
@@ -239,7 +260,17 @@ QcdxCreateShaderResourceView(
     QcdxDevice                     *pDevice = static_cast<QcdxDevice *>(hDevice.pDrvPrivate);
     QcdxResource                   *pResource = static_cast<QcdxResource *>(pArgs->hDrvResource.pDrvPrivate);
     D3D12_SHADER_RESOURCE_VIEW_DESC desc = {};
-    BOOL multisample = pResource && pResource->pResource->GetDesc().SampleDesc.Count > 1;
+    D3D12_RESOURCE_DESC             resourceDesc = {};
+    BOOL                            multisample = FALSE;
+    BOOL                            singleSlice = TRUE;
+    BOOL                            singleCube = TRUE;
+
+    if (pResource) {
+        resourceDesc = pResource->pResource->GetDesc();
+        multisample = resourceDesc.SampleDesc.Count > 1;
+        singleSlice = resourceDesc.DepthOrArraySize <= 1;
+        singleCube = resourceDesc.DepthOrArraySize <= 6;
+    }
 
     desc.Format = pArgs->Format;
     desc.Shader4ComponentMapping = pArgs->Shader4ComponentMapping;
@@ -251,15 +282,35 @@ QcdxCreateShaderResourceView(
                        static_cast<D3D12_BUFFER_SRV_FLAGS>(pArgs->Buffer.Flags)};
         break;
     case D3D12DDI_RD_TEXTURE1D:
-        desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1DARRAY;
-        desc.Texture1DArray = {pArgs->Tex1D.MostDetailedMip, pArgs->Tex1D.MipLevels,
-                               pArgs->Tex1D.FirstArraySlice, pArgs->Tex1D.ArraySize,
-                               pArgs->Tex1D.ResourceMinLODClamp};
+        if (singleSlice && pArgs->Tex1D.FirstArraySlice == 0 &&
+            (pArgs->Tex1D.ArraySize <= 1 || pArgs->Tex1D.ArraySize == ~0u)) {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
+            desc.Texture1D = {pArgs->Tex1D.MostDetailedMip, pArgs->Tex1D.MipLevels,
+                              pArgs->Tex1D.ResourceMinLODClamp};
+        }
+        else {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1DARRAY;
+            desc.Texture1DArray = {pArgs->Tex1D.MostDetailedMip, pArgs->Tex1D.MipLevels,
+                                   pArgs->Tex1D.FirstArraySlice, pArgs->Tex1D.ArraySize,
+                                   pArgs->Tex1D.ResourceMinLODClamp};
+        }
         break;
     case D3D12DDI_RD_TEXTURE2D:
         if (multisample) {
-            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
-            desc.Texture2DMSArray = {pArgs->Tex2D.FirstArraySlice, pArgs->Tex2D.ArraySize};
+            if (singleSlice && pArgs->Tex2D.FirstArraySlice == 0 &&
+                (pArgs->Tex2D.ArraySize <= 1 || pArgs->Tex2D.ArraySize == ~0u)) {
+                desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+            }
+            else {
+                desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
+                desc.Texture2DMSArray = {pArgs->Tex2D.FirstArraySlice, pArgs->Tex2D.ArraySize};
+            }
+        }
+        else if (singleSlice && pArgs->Tex2D.FirstArraySlice == 0 &&
+                 (pArgs->Tex2D.ArraySize <= 1 || pArgs->Tex2D.ArraySize == ~0u)) {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            desc.Texture2D = {pArgs->Tex2D.MostDetailedMip, pArgs->Tex2D.MipLevels,
+                              pArgs->Tex2D.PlaneSlice, pArgs->Tex2D.ResourceMinLODClamp};
         }
         else {
             desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
@@ -274,10 +325,18 @@ QcdxCreateShaderResourceView(
                           pArgs->Tex3D.ResourceMinLODClamp};
         break;
     case D3D12DDI_RD_TEXTURECUBE:
-        desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
-        desc.TextureCubeArray = {pArgs->TexCube.MostDetailedMip, pArgs->TexCube.MipLevels,
-                                 pArgs->TexCube.First2DArrayFace, pArgs->TexCube.NumCubes,
-                                 pArgs->TexCube.ResourceMinLODClamp};
+        if (singleCube && pArgs->TexCube.First2DArrayFace == 0 &&
+            (pArgs->TexCube.NumCubes <= 1 || pArgs->TexCube.NumCubes == ~0u)) {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+            desc.TextureCube = {pArgs->TexCube.MostDetailedMip, pArgs->TexCube.MipLevels,
+                                pArgs->TexCube.ResourceMinLODClamp};
+        }
+        else {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
+            desc.TextureCubeArray = {pArgs->TexCube.MostDetailedMip, pArgs->TexCube.MipLevels,
+                                     pArgs->TexCube.First2DArrayFace, pArgs->TexCube.NumCubes,
+                                     pArgs->TexCube.ResourceMinLODClamp};
+        }
         break;
     default:
         pDevice->pCallbacks->pfnSetErrorCb(pDevice->hRuntimeDevice, DXGI_ERROR_UNSUPPORTED);
@@ -300,6 +359,7 @@ QcdxCreateUnorderedAccessView(
     QcdxResource                    *pResource = static_cast<QcdxResource *>(pArgs->hDrvResource.pDrvPrivate);
     QcdxResource                    *pCounter = nullptr;
     D3D12_UNORDERED_ACCESS_VIEW_DESC desc = {};
+    BOOL                             singleSlice = !pResource || pResource->pResource->GetDesc().DepthOrArraySize <= 1;
 
     desc.Format = pArgs->Format;
     switch (pArgs->ResourceDimension) {
@@ -311,13 +371,27 @@ QcdxCreateUnorderedAccessView(
         pCounter = static_cast<QcdxResource *>(pArgs->Buffer.hDrvCounterResource.pDrvPrivate);
         break;
     case D3D12DDI_RD_TEXTURE1D:
-        desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1DARRAY;
-        desc.Texture1DArray = {pArgs->Tex1D.MipSlice, pArgs->Tex1D.FirstArraySlice, pArgs->Tex1D.ArraySize};
+        if (singleSlice && pArgs->Tex1D.FirstArraySlice == 0 &&
+            (pArgs->Tex1D.ArraySize <= 1 || pArgs->Tex1D.ArraySize == ~0u)) {
+            desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1D;
+            desc.Texture1D = {pArgs->Tex1D.MipSlice};
+        }
+        else {
+            desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1DARRAY;
+            desc.Texture1DArray = {pArgs->Tex1D.MipSlice, pArgs->Tex1D.FirstArraySlice, pArgs->Tex1D.ArraySize};
+        }
         break;
     case D3D12DDI_RD_TEXTURE2D:
-        desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
-        desc.Texture2DArray = {pArgs->Tex2D.MipSlice, pArgs->Tex2D.FirstArraySlice, pArgs->Tex2D.ArraySize,
-                               pArgs->Tex2D.PlaneSlice};
+        if (singleSlice && pArgs->Tex2D.FirstArraySlice == 0 &&
+            (pArgs->Tex2D.ArraySize <= 1 || pArgs->Tex2D.ArraySize == ~0u)) {
+            desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            desc.Texture2D = {pArgs->Tex2D.MipSlice, pArgs->Tex2D.PlaneSlice};
+        }
+        else {
+            desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+            desc.Texture2DArray = {pArgs->Tex2D.MipSlice, pArgs->Tex2D.FirstArraySlice, pArgs->Tex2D.ArraySize,
+                                   pArgs->Tex2D.PlaneSlice};
+        }
         break;
     case D3D12DDI_RD_TEXTURE3D:
         desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
@@ -344,19 +418,45 @@ QcdxCreateDepthStencilView(
     QcdxDevice                   *pDevice = static_cast<QcdxDevice *>(hDevice.pDrvPrivate);
     QcdxResource                 *pResource = static_cast<QcdxResource *>(pArgs->hDrvResource.pDrvPrivate);
     D3D12_DEPTH_STENCIL_VIEW_DESC desc = {};
-    BOOL multisample = pResource && pResource->pResource->GetDesc().SampleDesc.Count > 1;
+    D3D12_RESOURCE_DESC           resourceDesc = {};
+    BOOL                          multisample = FALSE;
+    BOOL                          singleSlice = TRUE;
+
+    if (pResource) {
+        resourceDesc = pResource->pResource->GetDesc();
+        multisample = resourceDesc.SampleDesc.Count > 1;
+        singleSlice = resourceDesc.DepthOrArraySize <= 1;
+    }
 
     desc.Format = pArgs->Format;
     desc.Flags = static_cast<D3D12_DSV_FLAGS>(pArgs->Flags);
     switch (pArgs->ResourceDimension) {
     case D3D12DDI_RD_TEXTURE1D:
-        desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE1DARRAY;
-        desc.Texture1DArray = {pArgs->Tex1D.MipSlice, pArgs->Tex1D.FirstArraySlice, pArgs->Tex1D.ArraySize};
+        if (singleSlice && pArgs->Tex1D.FirstArraySlice == 0 &&
+            (pArgs->Tex1D.ArraySize <= 1 || pArgs->Tex1D.ArraySize == ~0u)) {
+            desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE1D;
+            desc.Texture1D = {pArgs->Tex1D.MipSlice};
+        }
+        else {
+            desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE1DARRAY;
+            desc.Texture1DArray = {pArgs->Tex1D.MipSlice, pArgs->Tex1D.FirstArraySlice, pArgs->Tex1D.ArraySize};
+        }
         break;
     case D3D12DDI_RD_TEXTURE2D:
         if (multisample) {
-            desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY;
-            desc.Texture2DMSArray = {pArgs->Tex2D.FirstArraySlice, pArgs->Tex2D.ArraySize};
+            if (singleSlice && pArgs->Tex2D.FirstArraySlice == 0 &&
+                (pArgs->Tex2D.ArraySize <= 1 || pArgs->Tex2D.ArraySize == ~0u)) {
+                desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMS;
+            }
+            else {
+                desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY;
+                desc.Texture2DMSArray = {pArgs->Tex2D.FirstArraySlice, pArgs->Tex2D.ArraySize};
+            }
+        }
+        else if (singleSlice && pArgs->Tex2D.FirstArraySlice == 0 &&
+                 (pArgs->Tex2D.ArraySize <= 1 || pArgs->Tex2D.ArraySize == ~0u)) {
+            desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+            desc.Texture2D = {pArgs->Tex2D.MipSlice};
         }
         else {
             desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;

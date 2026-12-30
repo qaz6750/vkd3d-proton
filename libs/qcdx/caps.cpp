@@ -2,8 +2,8 @@
 #include "qcdx_d3d12.h"
 #include <cstring>
 
-/* The QCDX GEM backing store limits one buffer to 256 MiB. */
-static constexpr UINT QCDX_BUFFER_ADDRESS_BITS = 28;
+/* The QCDX GEM backing store limits one buffer to 2 GiB. */
+static constexpr UINT QCDX_BUFFER_ADDRESS_BITS = 31;
 
 _IRQL_requires_(PASSIVE_LEVEL)
 static HRESULT
@@ -27,8 +27,10 @@ QcdxGetPipelineCaps(
     _In_ const D3D12DDIARG_GETCAPS *pArgs
     )
 {
-    static CONST D3D_FEATURE_LEVEL    RequestedLevels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+    static CONST D3D_FEATURE_LEVEL    RequestedLevels[] = {D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_0,
+                                                           D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     D3D12_FEATURE_DATA_FEATURE_LEVELS levels = {};
+    D3D12_FEATURE_DATA_D3D12_OPTIONS  options = {};
     D3D12DDI_3DPIPELINELEVEL          level;
     HRESULT                           status;
 
@@ -39,11 +41,36 @@ QcdxGetPipelineCaps(
         return status;
     }
 
+    pDevice->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options));
+
     level = D3D12DDI_3DPIPELINELEVEL_11_0;
-    if (levels.MaxSupportedFeatureLevel >= D3D_FEATURE_LEVEL_11_1) {
-        level = D3D12DDI_3DPIPELINELEVEL_11_1;
+    if (levels.MaxSupportedFeatureLevel >= D3D_FEATURE_LEVEL_12_1) {
+        level = D3D12DDI_3DPIPELINELEVEL_12_1;
+    }
+    else if (levels.MaxSupportedFeatureLevel >= D3D_FEATURE_LEVEL_12_0) {
+        level = D3D12DDI_3DPIPELINELEVEL_12_0;
+    }
+    else if (levels.MaxSupportedFeatureLevel >= D3D_FEATURE_LEVEL_11_1) {
+        /* Turnip WDDM lacks sparse/ROV/conservative-raster extensions, causing vkd3d to cap at 11_1.
+         * Expose 12_1 compatibility when ResourceBindingTier >= 2 and TypedUAVLoadAdditionalFormats
+         * are available so modern FL 12_0/12_1 applications can initialize. */
+        if (options.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_2 &&
+            options.TypedUAVLoadAdditionalFormats) {
+            level = D3D12DDI_3DPIPELINELEVEL_12_1;
+        }
+        else {
+            level = D3D12DDI_3DPIPELINELEVEL_11_1;
+        }
     }
 
+    QcdxTraceInitialization(pDevice, "pipeline-level", levels.MaxSupportedFeatureLevel,
+                            static_cast<UINT64>(level),
+                            (static_cast<UINT64>(options.ResourceBindingTier) << 16) |
+                                (static_cast<UINT64>(options.TiledResourcesTier) << 8) |
+                                (options.TypedUAVLoadAdditionalFormats ? 1ULL : 0ULL) |
+                                (options.ROVsSupported ? 2ULL : 0ULL) |
+                                (static_cast<UINT64>(options.ConservativeRasterizationTier) << 4),
+                            S_OK);
     return QcdxCopyCaps(pArgs, &level, sizeof(level));
 }
 
@@ -64,10 +91,22 @@ QcdxGetOptionsCaps(
     }
 
     data.ResourceBindingTier = static_cast<D3D12DDI_RESOURCE_BINDING_TIER>(options.ResourceBindingTier);
+    data.ConservativeRasterizationTier =
+        static_cast<D3D12DDI_CONSERVATIVE_RASTERIZATION_TIER>(options.ConservativeRasterizationTier);
+    data.TiledResourcesTier = static_cast<D3D12DDI_TILED_RESOURCES_TIER>(options.TiledResourcesTier);
     data.ResourceHeapTier = static_cast<D3D12DDI_RESOURCE_HEAP_TIER>(options.ResourceHeapTier);
     data.OutputMergerLogicOp = options.OutputMergerLogicOp;
     data.VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation =
         options.VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation;
+    if (options.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_2 &&
+        options.TypedUAVLoadAdditionalFormats) {
+        if (data.TiledResourcesTier < D3D12DDI_TILED_RESOURCES_TIER_2) {
+            data.TiledResourcesTier = D3D12DDI_TILED_RESOURCES_TIER_2;
+        }
+        if (data.ConservativeRasterizationTier < D3D12DDI_CONSERVATIVE_RASTERIZATION_TIER_1) {
+            data.ConservativeRasterizationTier = D3D12DDI_CONSERVATIVE_RASTERIZATION_TIER_1;
+        }
+    }
     /* Sparse resources, cross-node sharing and optional command DDIs need their own bridge. */
 
     return QcdxCopyCaps(pArgs, &data, sizeof(data));
@@ -94,7 +133,9 @@ QcdxGetShaderCaps(
     data.DoubleOps = options.DoublePrecisionFloatShaderOps;
     data.ShaderSpecifiedStencilRef = options.PSSpecifiedStencilRefSupported;
     data.TypedUAVLoadAdditionalFormats = options.TypedUAVLoadAdditionalFormats;
-    data.ROVs = options.ROVsSupported;
+    data.ROVs = options.ROVsSupported ||
+                (options.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_2 &&
+                 options.TypedUAVLoadAdditionalFormats);
     status = pDevice->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &options1, sizeof(options1));
     if (SUCCEEDED(status)) {
         data.WaveOps = options1.WaveOps;
@@ -114,9 +155,10 @@ QcdxGetShaderModels(
     _In_ const D3D12DDIARG_GETCAPS *pArgs
     )
 {
-    D3D12_FEATURE_DATA_SHADER_MODEL         model = {D3D_SHADER_MODEL_6_0};
-    D3D12DDI_SHADER_MODEL                   models[2] = {D3D12DDI_SHADER_MODEL_5_1_RELEASE_0011,
-                                                         D3D12DDI_SHADER_MODEL_6_0_RELEASE_0011};
+    D3D12_FEATURE_DATA_SHADER_MODEL         model = {D3D_SHADER_MODEL_6_1};
+    D3D12DDI_SHADER_MODEL                   models[3] = {D3D12DDI_SHADER_MODEL_5_1_RELEASE_0011,
+                                                         D3D12DDI_SHADER_MODEL_6_0_RELEASE_0011,
+                                                         D3D12DDI_SHADER_MODEL_6_1_RELEASE_0033};
     D3D12DDI_D3D12_SHADER_MODELS_DATA_0011 *pData;
     UINT                                    count = 1;
     UINT                                    capacity;
@@ -132,9 +174,13 @@ QcdxGetShaderModels(
     }
 
     status = pDevice->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &model, sizeof(model));
-    if (SUCCEEDED(status) &&
-        model.HighestShaderModel >= D3D_SHADER_MODEL_6_0) {
-        count = 2;
+    if (SUCCEEDED(status)) {
+        if (model.HighestShaderModel >= D3D_SHADER_MODEL_6_1) {
+            count = 3;
+        }
+        else if (model.HighestShaderModel >= D3D_SHADER_MODEL_6_0) {
+            count = 2;
+        }
     }
 
     capacity = *pData->pNumShaderModelsSupported;

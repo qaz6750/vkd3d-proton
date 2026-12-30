@@ -37,9 +37,11 @@ static constexpr UINT32 QCDX_PSG1_TAG = 0x31475350;
 _IRQL_requires_(PASSIVE_LEVEL)
 static const CHAR *
 QcdxGetSemanticName(
-    _In_ UINT32 systemValue
+    _In_ UINT32 systemValue,
+    _In_ UINT32 mask
     )
 {
+    static CONST CHAR *CONST PackedTexcoordNames[] = {"TEXCOORD", "TEXCOORD_Y", "TEXCOORD_Z", "TEXCOORD_W"};
     static CONST CHAR *CONST SystemNames[] = {"TEXCOORD",
                                               "SV_Position",
                                               "SV_ClipDistance",
@@ -51,6 +53,17 @@ QcdxGetSemanticName(
                                               "SV_InstanceID",
                                               "SV_IsFrontFace",
                                               "SV_SampleIndex"};
+    UINT32 firstComponent = 0;
+
+    if (systemValue == D3D_NAME_UNDEFINED) {
+        if (mask & 0xf) {
+            while (firstComponent < 3 && !(mask & (1u << firstComponent))) {
+                ++firstComponent;
+            }
+        }
+
+        return PackedTexcoordNames[firstComponent];
+    }
 
     if (systemValue < ARRAYSIZE(SystemNames)) {
         return SystemNames[systemValue];
@@ -80,7 +93,13 @@ QcdxGetSemanticName(
     case D3D_NAME_INNER_COVERAGE:
         return "SV_InnerCoverage";
     default:
-        return "TEXCOORD";
+        if (mask & 0xf) {
+            while (firstComponent < 3 && !(mask & (1u << firstComponent))) {
+                ++firstComponent;
+            }
+        }
+
+        return PackedTexcoordNames[firstComponent];
     }
 }
 
@@ -134,6 +153,10 @@ QcdxAppendSignature(
     UINT                                    index;
     SIZE_T                                  nameBytes;
 
+    UINT32                                  clipIndex = 0;
+    UINT32                                  cullIndex = 0;
+    UINT32                                  semanticIndex;
+
     if (pSignature->count &&
         !pSignature->pEntries) {
         return E_INVALIDARG;
@@ -154,7 +177,20 @@ QcdxAppendSignature(
             systemValue = D3D_NAME_TARGET;
         }
 
-        pName = QcdxGetSemanticName(systemValue);
+        pName = QcdxGetSemanticName(systemValue, pEntry->Mask);
+        if (systemValue == D3D_NAME_UNDEFINED || systemValue == D3D_NAME_TARGET) {
+            semanticIndex = pEntry->Register;
+        }
+        else if (systemValue == D3D_NAME_CLIP_DISTANCE) {
+            semanticIndex = clipIndex++;
+        }
+        else if (systemValue == D3D_NAME_CULL_DISTANCE) {
+            semanticIndex = cullIndex++;
+        }
+        else {
+            semanticIndex = 0;
+        }
+
         nameBytes = std::strlen(pName) + 1;
         nameOffset = payload.size();
         if (nameOffset > MAXUINT32 - nameBytes) {
@@ -166,8 +202,7 @@ QcdxAppendSignature(
         pWords = reinterpret_cast<UINT32 *>(payload.data() + 8 + SIZE_T(index) * 32);
         pWords[0] = pEntry->Stream;
         pWords[1] = static_cast<UINT32>(nameOffset);
-        pWords[2] =
-            systemValue == D3D_NAME_UNDEFINED || systemValue == D3D_NAME_TARGET ? pEntry->Register : 0;
+        pWords[2] = semanticIndex;
         pWords[3] = systemValue;
         pWords[4] = pEntry->RegisterComponentType;
         pWords[5] = pEntry->Register;
@@ -427,7 +462,7 @@ QcdxCreateGeometryShaderWithStreamOutput(
             if (pSignature->Register == pEntry->RegisterIndex &&
                 pSignature->Stream == pEntry->Stream &&
                 (pSignature->Mask & pEntry->RegisterMask) == pEntry->RegisterMask) {
-                pDeclaration->SemanticName = QcdxGetSemanticName(pSignature->SystemValue);
+                pDeclaration->SemanticName = QcdxGetSemanticName(pSignature->SystemValue, pSignature->Mask);
                 pDeclaration->SemanticIndex = pSignature->SystemValue == D3D10_SB_NAME_UNDEFINED ?
                                                   pSignature->Register : 0;
                 break;

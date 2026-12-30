@@ -602,6 +602,62 @@ QcdxUnsupportedNativeFence(
     QcdxReportQueueError(pQueue, DXGI_ERROR_UNSUPPORTED, "native-fence");
 }
 
+_IRQL_requires_(PASSIVE_LEVEL)
+static VOID APIENTRY
+QcdxUnsupportedUpdateTileMappings(
+    _In_ D3D12DDI_HCOMMANDQUEUE                             hQueue,
+    _In_ D3D12DDI_HRESOURCE                                 hResource,
+    _In_ UINT                                               numTiledResourceRegions,
+    _In_reads_(numTiledResourceRegions)
+        const D3D12DDI_TILED_RESOURCE_COORDINATE           *pResourceRegionStartCoords,
+    _In_reads_opt_(numTiledResourceRegions)
+        const D3D12DDI_TILE_REGION_SIZE                    *pResourceRegionSizes,
+    _In_ D3D12DDI_HHEAP                                     hHeap,
+    _In_ UINT                                               numRanges,
+    _In_reads_opt_(numRanges) const D3D12DDI_TILE_RANGE_FLAGS *pRangeFlags,
+    _In_reads_opt_(numRanges) const UINT                   *pHeapStartOffsets,
+    _In_reads_opt_(numRanges) const UINT                   *pRangeTileCounts,
+    _In_ D3D12DDI_TILE_MAPPING_FLAGS                        flags
+    )
+{
+    QcdxQueue *pQueue = static_cast<QcdxQueue *>(hQueue.pDrvPrivate);
+
+    UNREFERENCED_PARAMETER(hResource);
+    UNREFERENCED_PARAMETER(numTiledResourceRegions);
+    UNREFERENCED_PARAMETER(pResourceRegionStartCoords);
+    UNREFERENCED_PARAMETER(pResourceRegionSizes);
+    UNREFERENCED_PARAMETER(hHeap);
+    UNREFERENCED_PARAMETER(numRanges);
+    UNREFERENCED_PARAMETER(pRangeFlags);
+    UNREFERENCED_PARAMETER(pHeapStartOffsets);
+    UNREFERENCED_PARAMETER(pRangeTileCounts);
+    UNREFERENCED_PARAMETER(flags);
+    QcdxReportQueueError(pQueue, DXGI_ERROR_UNSUPPORTED, "update-tile-mappings");
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static VOID APIENTRY
+QcdxUnsupportedCopyTileMappings(
+    _In_ D3D12DDI_HCOMMANDQUEUE                     hQueue,
+    _In_ D3D12DDI_HRESOURCE                         hDstResource,
+    _In_ const D3D12DDI_TILED_RESOURCE_COORDINATE  *pDstRegionStartCoord,
+    _In_ D3D12DDI_HRESOURCE                         hSrcResource,
+    _In_ const D3D12DDI_TILED_RESOURCE_COORDINATE  *pSrcRegionStartCoord,
+    _In_ const D3D12DDI_TILE_REGION_SIZE           *pRegionSize,
+    _In_ D3D12DDI_TILE_MAPPING_FLAGS                flags
+    )
+{
+    QcdxQueue *pQueue = static_cast<QcdxQueue *>(hQueue.pDrvPrivate);
+
+    UNREFERENCED_PARAMETER(hDstResource);
+    UNREFERENCED_PARAMETER(pDstRegionStartCoord);
+    UNREFERENCED_PARAMETER(hSrcResource);
+    UNREFERENCED_PARAMETER(pSrcRegionStartCoord);
+    UNREFERENCED_PARAMETER(pRegionSize);
+    UNREFERENCED_PARAMETER(flags);
+    QcdxReportQueueError(pQueue, DXGI_ERROR_UNSUPPORTED, "copy-tile-mappings");
+}
+
 _Use_decl_annotations_
 VOID
 QcdxFillQueueCoreTable(
@@ -624,6 +680,8 @@ QcdxFillQueueTable(
 {
     *pTable = {};
     pTable->pfnExecuteCommandLists = QcdxExecuteCommandLists;
+    pTable->pfnUpdateTileMappings = QcdxUnsupportedUpdateTileMappings;
+    pTable->pfnCopyTileMappings = QcdxUnsupportedCopyTileMappings;
     pTable->pfnSignalFence = QcdxUnsupportedNativeFence;
     pTable->pfnWaitForFence = QcdxUnsupportedNativeFence;
 }

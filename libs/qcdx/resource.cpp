@@ -122,6 +122,10 @@ QcdxCreateHeapAndResource(
     }
 
     if (pHeapArgs) {
+        const BOOL allowBuffers = (pHeapArgs->Flags & D3D12DDI_HEAP_FLAG_BUFFERS) != 0;
+        const BOOL allowRtDs = (pHeapArgs->Flags & D3D12DDI_HEAP_FLAG_RT_DS_TEXTURES) != 0;
+        const BOOL allowNonRtDs = (pHeapArgs->Flags & D3D12DDI_HEAP_FLAG_NON_RT_DS_TEXTURES) != 0;
+
         pHeap = new (hHeap.pDrvPrivate) QcdxHeap{};
         heapDesc.SizeInBytes = pHeapArgs->ByteSize;
         heapDesc.Alignment = pHeapArgs->Alignment;
@@ -131,10 +135,25 @@ QcdxCreateHeapAndResource(
         heapDesc.Properties.MemoryPoolPreference = static_cast<D3D12_MEMORY_POOL>(pHeapArgs->MemoryPool + 1);
         heapDesc.Properties.CreationNodeMask = pHeapArgs->CreationNodeMask;
         heapDesc.Properties.VisibleNodeMask = pHeapArgs->VisibleNodeMask;
-        if ((pHeapArgs->Flags & D3D12DDI_HEAP_FLAG_BUFFERS) &&
-            !(pHeapArgs->Flags &
-              (D3D12DDI_HEAP_FLAG_RT_DS_TEXTURES | D3D12DDI_HEAP_FLAG_NON_RT_DS_TEXTURES))) {
+        if (allowBuffers && !allowRtDs && !allowNonRtDs) {
             heapDesc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+        }
+        else if (!allowBuffers && allowRtDs && !allowNonRtDs) {
+            heapDesc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES;
+        }
+        else if (!allowBuffers && !allowRtDs && allowNonRtDs) {
+            heapDesc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+        }
+        else if (allowBuffers || allowRtDs || allowNonRtDs) {
+            if (!allowBuffers) {
+                heapDesc.Flags |= D3D12_HEAP_FLAG_DENY_BUFFERS;
+            }
+            if (!allowRtDs) {
+                heapDesc.Flags |= D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES;
+            }
+            if (!allowNonRtDs) {
+                heapDesc.Flags |= D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES;
+            }
         }
 
         if (pResource &&
@@ -162,7 +181,7 @@ QcdxCreateHeapAndResource(
                      (resourceDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) {
                 status = QcdxCreatePresentSurface(pDevice, hRuntimeResource, &resourceDesc,
                                                    &pResource->pSurface);
-                if (FAILED(status) && status != DXGI_ERROR_UNSUPPORTED) {
+                if (FAILED(status) && status != DXGI_ERROR_UNSUPPORTED && status != E_OUTOFMEMORY) {
                     goto failure;
                 }
             }
@@ -184,20 +203,35 @@ QcdxCreateHeapAndResource(
         if (FAILED(status)) {
             goto failure;
         }
+
+        pHeap->sizeInBytes = heapDesc.SizeInBytes;
+        pHeap->cpuAccessible = heapDesc.Properties.CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
+        pHeap->allowBuffers = allowBuffers || (!allowRtDs && !allowNonRtDs);
     }
     else {
         pParent = static_cast<QcdxResource *>(
             pResourceArgs->ReuseBufferGPUVA.BaseAddress.UMD.hResource.pDrvPrivate);
-        if (!pParent ||
-            !pParent->pHeap ||
-            pResourceArgs->ReuseBufferGPUVA.BaseAddress.UMD.Offset >
-                (std::numeric_limits<UINT64>::max)() - pParent->heapOffset) {
-            status = E_INVALIDARG;
-            goto failure;
-        }
+        if (pParent) {
+            if (!pParent->pHeap ||
+                pResourceArgs->ReuseBufferGPUVA.BaseAddress.UMD.Offset >
+                    (std::numeric_limits<UINT64>::max)() - pParent->heapOffset) {
+                status = E_INVALIDARG;
+                goto failure;
+            }
 
-        pHeap = pParent->pHeap;
-        heapOffset = pParent->heapOffset + pResourceArgs->ReuseBufferGPUVA.BaseAddress.UMD.Offset;
+            pHeap = pParent->pHeap;
+            heapOffset = pParent->heapOffset + pResourceArgs->ReuseBufferGPUVA.BaseAddress.UMD.Offset;
+        }
+        else {
+            pHeap = static_cast<QcdxHeap *>(hHeap.pDrvPrivate);
+            if (!pHeap ||
+                !pHeap->pHeap) {
+                status = E_INVALIDARG;
+                goto failure;
+            }
+
+            heapOffset = pResourceArgs->ReuseBufferGPUVA.BaseAddress.UMD.Offset;
+        }
     }
 
     if (pResource) {
@@ -275,16 +309,43 @@ QcdxMapHeap(
     _Outptr_ VOID       **ppData
     )
 {
-    QcdxHeap *pHeap = static_cast<QcdxHeap *>(hHeap.pDrvPrivate);
+    QcdxDevice         *pDevice = static_cast<QcdxDevice *>(hDevice.pDrvPrivate);
+    QcdxHeap           *pHeap = static_cast<QcdxHeap *>(hHeap.pDrvPrivate);
+    D3D12_RESOURCE_DESC bufferDesc = {};
+    HRESULT             status;
 
-    UNREFERENCED_PARAMETER(hDevice);
     if (!ppData) {
         return E_INVALIDARG;
     }
 
     *ppData = nullptr;
-    if (!pHeap ||
-        !pHeap->pMappedResource ||
+    if (!pDevice ||
+        !pHeap) {
+        return DXGI_ERROR_UNSUPPORTED;
+    }
+
+    if (!pHeap->pMappedResource &&
+        pHeap->pHeap &&
+        pHeap->cpuAccessible &&
+        pHeap->allowBuffers &&
+        pHeap->sizeInBytes) {
+        bufferDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bufferDesc.Width = pHeap->sizeInBytes;
+        bufferDesc.Height = 1;
+        bufferDesc.DepthOrArraySize = 1;
+        bufferDesc.MipLevels = 1;
+        bufferDesc.Format = DXGI_FORMAT_UNKNOWN;
+        bufferDesc.SampleDesc.Count = 1;
+        bufferDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        status = pDevice->pDevice->CreatePlacedResource(pHeap->pHeap, 0, &bufferDesc,
+                                                        D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                        IID_PPV_ARGS(&pHeap->pMappedResource));
+        if (FAILED(status)) {
+            return status;
+        }
+    }
+
+    if (!pHeap->pMappedResource ||
         pHeap->pMappedResource->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
         return DXGI_ERROR_UNSUPPORTED;
     }

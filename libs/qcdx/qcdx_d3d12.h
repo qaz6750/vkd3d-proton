@@ -37,6 +37,9 @@ struct QcdxHeap
 {
     ID3D12Heap     *pHeap;
     ID3D12Resource *pMappedResource;
+    UINT64          sizeInBytes;
+    BOOL            cpuAccessible;
+    BOOL            allowBuffers;
 };
 
 struct QcdxPresentSurface;

@@ -1623,6 +1623,29 @@ QcdxClearRootArguments(
     QcdxClearRootParameters(pList, &pList->computeRoot, FALSE);
 }
 
+_IRQL_requires_(PASSIVE_LEVEL)
+static VOID APIENTRY
+QcdxUnsupportedCopyTiles(
+    _In_ D3D12DDI_HCOMMANDLIST                     hList,
+    _In_ D3D12DDI_HRESOURCE                        hResource,
+    _In_ const D3D12DDI_TILED_RESOURCE_COORDINATE *pRegionStartCoord,
+    _In_ const D3D12DDI_TILE_REGION_SIZE          *pRegionSize,
+    _In_ D3D12DDI_HRESOURCE                        hBuffer,
+    _In_ UINT64                                    bufferStartOffsetInBytes,
+    _In_ D3D12DDI_TILE_COPY_FLAGS                  flags
+    )
+{
+    QcdxCommandList *pList = static_cast<QcdxCommandList *>(hList.pDrvPrivate);
+
+    UNREFERENCED_PARAMETER(hResource);
+    UNREFERENCED_PARAMETER(pRegionStartCoord);
+    UNREFERENCED_PARAMETER(pRegionSize);
+    UNREFERENCED_PARAMETER(hBuffer);
+    UNREFERENCED_PARAMETER(bufferStartOffsetInBytes);
+    UNREFERENCED_PARAMETER(flags);
+    QcdxSetCommandError(pList, DXGI_ERROR_UNSUPPORTED);
+}
+
 _Use_decl_annotations_
 VOID
 QcdxFillCommandListTable(
@@ -1631,6 +1654,7 @@ QcdxFillCommandListTable(
 {
     *pTable = {};
     pTable->pfnBlt = QcdxBlt;
+    pTable->pfnCopyTiles = QcdxUnsupportedCopyTiles;
     pTable->pfnResourceResolveSubresourceRegion = QcdxResolveSubresourceRegion;
     pTable->pfnClearRootArguments = QcdxClearRootArguments;
     pTable->pfnSetMarker = QcdxSetMarker;
