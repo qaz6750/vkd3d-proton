@@ -10,6 +10,7 @@
 struct QcdxAdapter
 {
     LUID              luid;
+    UINT32            features;
     ID3D12Device     *pDevice;
     D3D12DDI_HRTTABLE hCommandTable;
 };
@@ -21,7 +22,25 @@ struct QcdxDevice
     D3DDDI_DEVICECALLBACKS                         kernelCallbacks;
     D3D12DDI_HRTDEVICE                             hRuntimeDevice;
     const D3D12DDI_CORELAYER_DEVICECALLBACKS_0022 *pCallbacks;
+    SRWLOCK                                        pagingLock;
+    D3DDDICB_CREATEPAGINGQUEUE                     pagingQueue;
+    BOOL                                           hasPagingQueue;
+    volatile LONG                                  gpuPublishEnabled;
 };
+
+_IRQL_requires_(PASSIVE_LEVEL)
+HRESULT
+QcdxMakeAllocationResident(
+    _In_ QcdxDevice    *pDevice,
+    _In_ D3DKMT_HANDLE  hAllocation
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+QcdxEvictAllocation(
+    _In_ QcdxDevice    *pDevice,
+    _In_ D3DKMT_HANDLE  hAllocation
+    );
 
 _IRQL_requires_(PASSIVE_LEVEL)
 HRESULT APIENTRY QcdxGetCaps(_In_ D3D12DDI_HADAPTER          hAdapter,
@@ -45,6 +64,23 @@ struct QcdxHeap
 struct QcdxPresentSurface;
 struct QcdxPresentSource;
 struct QcdxPresentTransfer;
+
+struct QcdxBlitFence
+{
+    QcdxDevice            *pDevice;
+    D3DKMT_HANDLE          hFence;
+    const volatile UINT64 *pCpuVa;
+
+    ~QcdxBlitFence()
+    {
+        if (hFence && pDevice && pDevice->kernelCallbacks.pfnDestroySynchronizationObjectCb) {
+            D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT destroy = {};
+            destroy.hSyncObject = hFence;
+            pDevice->kernelCallbacks.pfnDestroySynchronizationObjectCb(
+                pDevice->hRuntimeDevice.handle, &destroy);
+        }
+    }
+};
 
 struct QcdxResource
 {
@@ -152,8 +188,37 @@ _IRQL_requires_(PASSIVE_LEVEL)
 HRESULT
 QcdxPreparePresentTransfer(
     _In_ D3D12DDI_HCOMMANDLIST                            hList,
+    _In_ BOOL                                             allowGpuPublish,
     _Out_ std::shared_ptr<QcdxPresentTransfer>           *pTransfer,
     _Outptr_result_maybenull_ ID3D12CommandList          **ppCommands
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+BOOL
+QcdxIsGpuPublishTransfer(_In_ const std::shared_ptr<QcdxPresentTransfer> *pTransfer);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+QcdxGetGpuPublishOperands(
+    _In_ const std::shared_ptr<QcdxPresentTransfer> *pTransfer,
+    _Out_ D3DKMT_HANDLE                             *pSourceAllocation,
+    _Out_ D3DKMT_HANDLE                             *pDestinationAllocation,
+    _Out_ UINT32                                    *pWidth,
+    _Out_ UINT32                                    *pHeight
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+QcdxAttachGpuPublishFence(
+    _In_ const std::shared_ptr<QcdxPresentTransfer> *pTransfer,
+    _In_ const std::shared_ptr<QcdxBlitFence>       *pBlitFence,
+    _In_ UINT64                                      fenceValue
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+HRESULT
+QcdxFallbackPresentTransferToCpu(
+    _In_ const std::shared_ptr<QcdxPresentTransfer> *pTransfer
     );
 
 _IRQL_requires_(PASSIVE_LEVEL)

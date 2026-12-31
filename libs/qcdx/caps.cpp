@@ -243,9 +243,13 @@ QcdxQueryCaps(
             return status;
         }
 
+        /* qcdxkm rejects MSM_BO_CACHED_COHERENT and software-flushes MSM_BO_CACHED via
+         * KeFlushIoBuffers before and after every GPU submission. Report non-cache-coherent
+         * UMA (CacheCoherent = FALSE) so D3D12 maps UPLOAD heaps to WRITE_COMBINE instead of
+         * WRITE_BACK, while keeping IOCoherent = TRUE as required by x86/x64 d3d12core.dll. */
         memory.UMA = architecture.UMA;
-        memory.IOCoherent = architecture.CacheCoherentUMA;
-        memory.CacheCoherent = architecture.CacheCoherentUMA;
+        memory.IOCoherent = TRUE;
+        memory.CacheCoherent = FALSE;
         return QcdxCopyCaps(pArgs, &memory, sizeof(memory));
     case D3D12DDICAPS_TYPE_GPUVA_CAPS:
         status = pAdapter->pDevice->CheckFeatureSupport(D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT, &addresses,

@@ -150,7 +150,29 @@ QcdxCreateDevice(
     pDevice->kernelCallbacks = *pArgs->pKTCallbacks;
     pDevice->hRuntimeDevice = pArgs->hRTDevice;
     pDevice->pCallbacks = pArgs->p12UMCallbacks_0022;
-    QcdxTraceInitialization(pDevice, "device-create", pArgs->Interface, pArgs->Version, pArgs->Flags, S_OK);
+    InitializeSRWLock(&pDevice->pagingLock);
+    {
+        CHAR envVal[4] = {};
+        BOOL envDisable =
+            GetEnvironmentVariableA("QCDX_D3D12_GPU_PUBLISH", envVal, ARRAYSIZE(envVal)) == 1 &&
+            envVal[0] == '0';
+        UINT64 cbMask =
+            (pDevice->kernelCallbacks.pfnRenderCb ? 1ULL : 0ULL) |
+            (pDevice->kernelCallbacks.pfnCreatePagingQueueCb ? 2ULL : 0ULL) |
+            (pDevice->kernelCallbacks.pfnMakeResidentCb ? 4ULL : 0ULL) |
+            (pDevice->kernelCallbacks.pfnEvictCb ? 8ULL : 0ULL) |
+            (pDevice->kernelCallbacks.pfnWaitForSynchronizationObjectFromCpuCb ? 16ULL : 0ULL);
+
+        pDevice->gpuPublishEnabled =
+            (!envDisable &&
+             (pAdapter->features & QCDX_CAP_GPU_PUBLISH) != 0 &&
+             pDevice->kernelCallbacks.pfnRenderCb != nullptr &&
+             pDevice->pCallbacks &&
+             pDevice->pCallbacks->pfnAllocateCb != nullptr &&
+             pDevice->pCallbacks->pfnDeallocateCb != nullptr) ? 1 : 0;
+        QcdxTraceInitialization(pDevice, "device-create", pArgs->Interface, cbMask,
+                                  static_cast<UINT64>(pDevice->gpuPublishEnabled), S_OK);
+    }
     return S_OK;
 }
 
@@ -164,8 +186,80 @@ QcdxDestroyDevice(
 
     if (pDevice &&
         pDevice->pDevice) {
+        if (pDevice->hasPagingQueue &&
+            pDevice->kernelCallbacks.pfnDestroyPagingQueueCb) {
+            D3DDDI_DESTROYPAGINGQUEUE destroy = {};
+            destroy.hPagingQueue = pDevice->pagingQueue.hPagingQueue;
+            pDevice->kernelCallbacks.pfnDestroyPagingQueueCb(pDevice->hRuntimeDevice.handle, &destroy);
+            pDevice->hasPagingQueue = FALSE;
+        }
         pDevice->pDevice->Release();
         pDevice->~QcdxDevice();
+    }
+}
+
+_Use_decl_annotations_
+HRESULT
+QcdxMakeAllocationResident(
+    QcdxDevice    *pDevice,
+    D3DKMT_HANDLE  hAllocation
+    )
+{
+    D3DDDI_MAKERESIDENT resident = {};
+    HRESULT             status = S_OK;
+
+    if (!pDevice || !hAllocation) {
+        return E_INVALIDARG;
+    }
+    if (!pDevice->kernelCallbacks.pfnCreatePagingQueueCb ||
+        !pDevice->kernelCallbacks.pfnMakeResidentCb) {
+        return S_OK;
+    }
+
+    AcquireSRWLockExclusive(&pDevice->pagingLock);
+    if (!pDevice->hasPagingQueue) {
+        pDevice->pagingQueue = {};
+        pDevice->pagingQueue.Priority = D3DDDI_PAGINGQUEUE_PRIORITY_NORMAL;
+        status = pDevice->kernelCallbacks.pfnCreatePagingQueueCb(
+            pDevice->hRuntimeDevice.handle, &pDevice->pagingQueue);
+        if (SUCCEEDED(status) && pDevice->pagingQueue.hPagingQueue) {
+            pDevice->hasPagingQueue = TRUE;
+        }
+    }
+    if (SUCCEEDED(status) && pDevice->hasPagingQueue) {
+        resident.hPagingQueue = pDevice->pagingQueue.hPagingQueue;
+        resident.NumAllocations = 1;
+        resident.AllocationList = &hAllocation;
+        resident.Flags.CantTrimFurther = TRUE;
+        status = pDevice->kernelCallbacks.pfnMakeResidentCb(pDevice->hRuntimeDevice.handle, &resident);
+    }
+    ReleaseSRWLockExclusive(&pDevice->pagingLock);
+
+    if (status == E_PENDING &&
+        pDevice->pagingQueue.hSyncObject &&
+        pDevice->kernelCallbacks.pfnWaitForSynchronizationObjectFromCpuCb) {
+        D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = {};
+        wait.ObjectCount = 1;
+        wait.ObjectHandleArray = &pDevice->pagingQueue.hSyncObject;
+        wait.FenceValueArray = &resident.PagingFenceValue;
+        status = pDevice->kernelCallbacks.pfnWaitForSynchronizationObjectFromCpuCb(
+            pDevice->hRuntimeDevice.handle, &wait);
+    }
+    return status;
+}
+
+_Use_decl_annotations_
+VOID
+QcdxEvictAllocation(
+    QcdxDevice    *pDevice,
+    D3DKMT_HANDLE  hAllocation
+    )
+{
+    if (pDevice && hAllocation && pDevice->kernelCallbacks.pfnEvictCb) {
+        D3DDDICB_EVICT evict = {};
+        evict.NumAllocations = 1;
+        evict.AllocationList = &hAllocation;
+        pDevice->kernelCallbacks.pfnEvictCb(pDevice->hRuntimeDevice.handle, &evict);
     }
 }
 
@@ -377,6 +471,7 @@ extern "C"
     luid.LowPart = info.luid_low;
     luid.HighPart = info.luid_high;
     pAdapter->luid = luid;
+    pAdapter->features = info.base.features;
     status = Vkd3dCreateDeviceFromLuid(&luid, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device),
                                        reinterpret_cast<VOID **>(&pAdapter->pDevice));
     if (FAILED(status)) {

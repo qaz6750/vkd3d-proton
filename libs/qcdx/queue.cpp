@@ -1,5 +1,6 @@
 /* Bridge runtime context ordering to the independent vkd3d command queue. */
 #include "qcdx_d3d12.h"
+#include <cstring>
 #include <new>
 #include <vector>
 #include <mutex>
@@ -42,10 +43,14 @@ struct QcdxQueue
     HANDLE                   hCompletionWorker;
     HANDLE                   hAdmissionWake;
     HANDLE                   hCompletionWake;
-    HANDLE                   hStop;
-    D3DKMT_HANDLE            hRuntimeFence;
-    D3D12DDI_HRTCOMMANDQUEUE hRuntimeQueue;
-    std::mutex               submitMutex;
+    HANDLE                          hStop;
+    D3DKMT_HANDLE                   hRuntimeFence;
+    D3D12DDI_HRTCOMMANDQUEUE        hRuntimeQueue;
+    D3DDDICB_RENDER                 renderBuffers;
+    std::shared_ptr<QcdxBlitFence>  pBlitFence;
+    UINT64                          blitSubmitted;
+    BOOL                            gpuPublishReady;
+    std::mutex                      submitMutex;
     SRWLOCK                  lock;
     QcdxQueueJob            *pAdmissionHead;
     QcdxQueueJob            *pAdmissionTail;
@@ -512,6 +517,13 @@ QcdxCreateQueue(
     }
 
     pQueue->hContext = context.hContext;
+    pQueue->renderBuffers = {};
+    pQueue->renderBuffers.pNewCommandBuffer = context.pCommandBuffer;
+    pQueue->renderBuffers.NewCommandBufferSize = context.CommandBufferSize;
+    pQueue->renderBuffers.pNewAllocationList = context.pAllocationList;
+    pQueue->renderBuffers.NewAllocationListSize = context.AllocationListSize;
+    pQueue->renderBuffers.pNewPatchLocationList = context.pPatchLocationList;
+    pQueue->renderBuffers.NewPatchLocationListSize = context.PatchLocationListSize;
     runtimeFence.Info.Type = D3DDDI_MONITORED_FENCE;
     status = pDevice->kernelCallbacks.pfnCreateSynchronizationObject2Cb(pDevice->hRuntimeDevice.handle,
                                                                         &runtimeFence);
@@ -520,6 +532,35 @@ QcdxCreateQueue(
     }
 
     pQueue->hRuntimeFence = runtimeFence.hSyncObject;
+
+    if (InterlockedCompareExchange(&pDevice->gpuPublishEnabled, 0, 0) != 0 &&
+        pQueue->renderBuffers.pNewCommandBuffer &&
+        pQueue->renderBuffers.NewCommandBufferSize >= sizeof(qcdx_region_command) &&
+        pQueue->renderBuffers.pNewAllocationList &&
+        pQueue->renderBuffers.NewAllocationListSize >= 2) {
+        D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 blitFenceDesc = {};
+        blitFenceDesc.Info.Type = D3DDDI_MONITORED_FENCE;
+        if (SUCCEEDED(pDevice->kernelCallbacks.pfnCreateSynchronizationObject2Cb(
+                pDevice->hRuntimeDevice.handle, &blitFenceDesc)) &&
+            blitFenceDesc.hSyncObject &&
+            blitFenceDesc.Info.MonitoredFence.FenceValueCPUVirtualAddress) {
+            try {
+                auto blitFence = std::make_shared<QcdxBlitFence>();
+                blitFence->pDevice = pDevice;
+                blitFence->hFence = blitFenceDesc.hSyncObject;
+                blitFence->pCpuVa = static_cast<const volatile UINT64 *>(
+                    blitFenceDesc.Info.MonitoredFence.FenceValueCPUVirtualAddress);
+                pQueue->pBlitFence = std::move(blitFence);
+                pQueue->gpuPublishReady = TRUE;
+            }
+            catch (const std::bad_alloc &) {
+                D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT destroyBlit = {};
+                destroyBlit.hSyncObject = blitFenceDesc.hSyncObject;
+                pDevice->kernelCallbacks.pfnDestroySynchronizationObjectCb(
+                    pDevice->hRuntimeDevice.handle, &destroyBlit);
+            }
+        }
+    }
     pQueue->hAdmissionWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!pQueue->hAdmissionWake) {
         status = HRESULT_FROM_WIN32(GetLastError());
@@ -626,7 +667,11 @@ QcdxExecuteCommandLists(
             goto failure;
         }
 
-        status = QcdxPreparePresentTransfer(pLists[index], &transfer, &pPresentCommands);
+        status = QcdxPreparePresentTransfer(
+            pLists[index],
+            pQueue->gpuPublishReady && pQueue->pBlitFence != nullptr,
+            &transfer,
+            &pPresentCommands);
         if (FAILED(status)) {
             pStep = "submit-present-transfer";
             goto failure;
@@ -688,6 +733,68 @@ QcdxExecuteCommandLists(
     if (FAILED(status)) {
         QcdxReportQueueError(pQueue, status, pStep);
         SetEvent(pJob->hAdmission);
+    }
+
+    for (const std::shared_ptr<QcdxPresentTransfer> &presentTransfer : pJob->presentTransfers) {
+        if (!QcdxIsGpuPublishTransfer(&presentTransfer)) {
+            continue;
+        }
+
+        D3DKMT_HANDLE       srcAlloc = 0;
+        D3DKMT_HANDLE       dstAlloc = 0;
+        UINT32              width = 0;
+        UINT32              height = 0;
+        qcdx_region_command copyCmd = {};
+        D3DDDICB_RENDER     render = {};
+        HRESULT             renderStatus = E_FAIL;
+
+        QcdxGetGpuPublishOperands(&presentTransfer, &srcAlloc, &dstAlloc, &width, &height);
+        if (pQueue->gpuPublishReady &&
+            pQueue->renderBuffers.pNewCommandBuffer &&
+            pQueue->renderBuffers.NewCommandBufferSize >= sizeof(copyCmd) &&
+            pQueue->renderBuffers.pNewAllocationList &&
+            pQueue->renderBuffers.NewAllocationListSize >= 2) {
+            copyCmd.header.magic = QCDX_ESC_MAGIC;
+            copyCmd.header.operation = QCDX_RENDER_COPY_REGION;
+            copyCmd.region = {0, 0, 0, 0, width, height};
+            std::memcpy(pQueue->renderBuffers.pNewCommandBuffer, &copyCmd, sizeof(copyCmd));
+            pQueue->renderBuffers.pNewAllocationList[0] = {};
+            pQueue->renderBuffers.pNewAllocationList[0].hAllocation = srcAlloc;
+            pQueue->renderBuffers.pNewAllocationList[1] = {};
+            pQueue->renderBuffers.pNewAllocationList[1].hAllocation = dstAlloc;
+            pQueue->renderBuffers.pNewAllocationList[1].WriteOperation = TRUE;
+
+            render.hContext = pQueue->hContext;
+            render.NumAllocations = 2;
+            render.CommandLength = sizeof(copyCmd);
+            renderStatus = pQueue->pDevice->kernelCallbacks.pfnRenderCb(
+                pQueue->pDevice->hRuntimeDevice.handle, &render);
+            if (SUCCEEDED(renderStatus)) {
+                D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 blitSignal = {};
+                UINT64                                       blitValue = ++pQueue->blitSubmitted;
+
+                pQueue->renderBuffers = render;
+                blitSignal.ObjectCount = 1;
+                blitSignal.ObjectHandleArray = &pQueue->pBlitFence->hFence;
+                blitSignal.MonitoredFenceValueArray = &blitValue;
+                blitSignal.BroadcastContextCount = 1;
+                blitSignal.BroadcastContextArray = &pQueue->hContext;
+                if (SUCCEEDED(pQueue->pDevice->kernelCallbacks.pfnSignalSynchronizationObjectFromGpu2Cb(
+                        pQueue->pDevice->hRuntimeDevice.handle, &blitSignal))) {
+                    QcdxAttachGpuPublishFence(&presentTransfer, &pQueue->pBlitFence, blitValue);
+                }
+            }
+        }
+
+        if (FAILED(renderStatus)) {
+            QcdxTraceInitialization(pQueue, "gpu-publish-render-fallback", width, height, 0, renderStatus);
+            pQueue->gpuPublishReady = FALSE;
+            InterlockedExchange(&pQueue->pDevice->gpuPublishEnabled, 0);
+            status = QcdxFallbackPresentTransferToCpu(&presentTransfer);
+            if (FAILED(status)) {
+                QcdxReportQueueError(pQueue, status, "gpu-publish-cpu-fallback");
+            }
+        }
     }
 
     AcquireSRWLockExclusive(&pQueue->lock);

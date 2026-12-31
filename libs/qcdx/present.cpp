@@ -6,15 +6,40 @@
 
 struct QcdxPresentSlot
 {
+    QcdxDevice                       *pDevice;
     ID3D12CommandAllocator           *pAllocator;
     ID3D12GraphicsCommandList        *pCommands;
     ID3D12Resource                   *pReadback;
     ID3D12Resource                   *pCachedSource;
+    VOID                             *pMappedPixels;
+    D3DKMT_HANDLE                     hPublishSource;
+    std::shared_ptr<QcdxBlitFence>    pBlitFence;
+    UINT64                            blitFenceValue;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
     UINT64                            bytes;
+    BOOL                              gpuPublish;
 
     ~QcdxPresentSlot()
     {
+        if (hPublishSource && pDevice && pDevice->pCallbacks && pDevice->pCallbacks->pfnDeallocateCb) {
+            D3D12DDICB_DEALLOCATE_0022 deallocate = {};
+            HRESULT                    status;
+
+            QcdxEvictAllocation(pDevice, hPublishSource);
+            deallocate.NumAllocations = 1;
+            deallocate.HandleList = &hPublishSource;
+            deallocate.Flags = D3D12DDI_DEALLOCATE_FLAGS_0022_SYNCHRONOUS_DESTROY;
+            status = pDevice->pCallbacks->pfnDeallocateCb(pDevice->hRuntimeDevice, &deallocate);
+            if (FAILED(status)) {
+                QcdxLogFailure(this, "present-publish-source-destroy", status);
+            }
+            hPublishSource = 0;
+        }
+        if (pMappedPixels && pReadback) {
+            D3D12_RANGE writtenRange = {};
+            pReadback->Unmap(0, &writtenRange);
+            pMappedPixels = nullptr;
+        }
         if (pCommands) {
             pCommands->Release();
         }
@@ -32,6 +57,7 @@ struct QcdxPresentSurface
     QcdxDevice                                    *pDevice;
     HANDLE                                         hResource;
     D3DKMT_HANDLE                                  hAllocation;
+    BOOL                                           resident;
     qcdx_alloc                                     layout;
     SRWLOCK                                        slotLock;
     std::vector<std::unique_ptr<QcdxPresentSlot>>  freeSlots;
@@ -42,6 +68,10 @@ struct QcdxPresentSurface
         HRESULT                   status;
 
         freeSlots.clear();
+        if (resident && hAllocation && pDevice) {
+            QcdxEvictAllocation(pDevice, hAllocation);
+            resident = FALSE;
+        }
         if (hAllocation && hResource) {
             deallocate.hResource = hResource;
             deallocate.Flags = D3D12DDI_DEALLOCATE_FLAGS_0022_NONE;
@@ -72,6 +102,7 @@ struct QcdxPresentTransfer
     std::unique_ptr<QcdxPresentSlot>   pSlot;
     VOID                              *pDisplayPixels;
     BOOL                               locked;
+    BOOL                               gpuPublish;
     BOOL                               reusable;
 
     ~QcdxPresentTransfer()
@@ -103,6 +134,139 @@ struct QcdxPresentTransfer
         }
     }
 };
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static BOOL
+QcdxFormatSupportsGpuPublish(
+    _In_ UINT32 format
+    )
+{
+    return format == 21 || format == 22 || format == 32;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static BOOL
+QcdxSlotIsReady(
+    _In_ const QcdxPresentSlot *pSlot
+    )
+{
+    if (!pSlot->gpuPublish ||
+        !pSlot->pBlitFence ||
+        !pSlot->pBlitFence->pCpuVa ||
+        !pSlot->blitFenceValue) {
+        return TRUE;
+    }
+
+    return *pSlot->pBlitFence->pCpuVa >= pSlot->blitFenceValue;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static HRESULT
+QcdxCreatePublishSourceSlot(
+    _In_ QcdxPresentSurface                        *pSurface,
+    _In_ const D3D12_PLACED_SUBRESOURCE_FOOTPRINT  *pFootprint,
+    _In_ UINT64                                     stagingBytes,
+    _Out_ std::unique_ptr<QcdxPresentSlot>         *pOutSlot
+    )
+{
+    QcdxDevice                     *pQcdxDevice = pSurface->pDevice;
+    ID3D12Device                   *pDevice = pQcdxDevice->pDevice;
+    std::unique_ptr<QcdxPresentSlot> slot;
+    D3D12_HEAP_PROPERTIES           properties = {};
+    D3D12_RESOURCE_DESC             stagingDesc = {};
+    D3D12_RANGE                     emptyRange = {};
+    qcdx_alloc                      src = {};
+    D3D12DDI_ALLOCATION_INFO_0022   allocation = {};
+    D3D12DDICB_ALLOCATE_0022        allocate = {};
+    VOID                           *pMapped = nullptr;
+    UINT64                          address;
+    HRESULT                         status;
+
+    pOutSlot->reset();
+    try {
+        slot = std::make_unique<QcdxPresentSlot>();
+    }
+    catch (const std::bad_alloc &) {
+        return E_OUTOFMEMORY;
+    }
+
+    slot->pDevice = pQcdxDevice;
+    slot->footprint = *pFootprint;
+    slot->bytes = stagingBytes;
+    slot->gpuPublish = TRUE;
+
+    properties.Type = D3D12_HEAP_TYPE_CUSTOM;
+    properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
+    properties.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+    stagingDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    stagingDesc.Width = stagingBytes;
+    stagingDesc.Height = 1;
+    stagingDesc.DepthOrArraySize = 1;
+    stagingDesc.MipLevels = 1;
+    stagingDesc.SampleDesc.Count = 1;
+    stagingDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    status = pDevice->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &stagingDesc,
+                                              D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                              IID_PPV_ARGS(&slot->pReadback));
+    if (FAILED(status)) {
+        return status;
+    }
+
+    status = slot->pReadback->Map(0, &emptyRange, &pMapped);
+    if (FAILED(status) || !pMapped) {
+        return FAILED(status) ? status : E_FAIL;
+    }
+
+    slot->pMappedPixels = pMapped;
+    address = static_cast<UINT64>(reinterpret_cast<uintptr_t>(pMapped)) + pFootprint->Offset;
+    if (!address || (address & 4095u) != 0) {
+        return DXGI_ERROR_UNSUPPORTED;
+    }
+
+    src.magic = QCDX_ALLOC_MAGIC;
+    src.kind = QCDX_ALLOC_UMD;
+    src.flags = QCDX_ALLOC_F_PUBLISH_SOURCE;
+    src.width = pSurface->layout.width;
+    src.height = pSurface->layout.height;
+    src.pitch = pFootprint->Footprint.RowPitch;
+    src.format = pSurface->layout.format;
+    src.size = static_cast<UINT32>(stagingBytes);
+    src.reserved[0] = static_cast<UINT32>(address);
+    src.reserved[1] = static_cast<UINT32>(address >> 32);
+
+    allocation.pSystemMem = reinterpret_cast<const VOID *>(static_cast<uintptr_t>(address));
+    allocation.pPrivateDriverData = &src;
+    allocation.PrivateDriverDataSize = sizeof(src);
+    allocate.NumAllocations = 1;
+    allocate.pAllocationInfo = &allocation;
+    allocate.pPrivateDriverData = &src;
+    allocate.PrivateDriverDataSize = sizeof(src);
+    status = pQcdxDevice->pCallbacks->pfnAllocateCb(pQcdxDevice->hRuntimeDevice, &allocate);
+    if (FAILED(status) || !allocation.hAllocation) {
+        return FAILED(status) ? status : DXGI_ERROR_UNSUPPORTED;
+    }
+
+    slot->hPublishSource = allocation.hAllocation;
+    status = QcdxMakeAllocationResident(pQcdxDevice, slot->hPublishSource);
+    if (FAILED(status)) {
+        return status;
+    }
+
+    status = pDevice->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                             IID_PPV_ARGS(&slot->pAllocator));
+    if (FAILED(status)) {
+        return status;
+    }
+
+    status = pDevice->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot->pAllocator, nullptr,
+                                        IID_PPV_ARGS(&slot->pCommands));
+    if (FAILED(status)) {
+        return status;
+    }
+
+    *pOutSlot = std::move(slot);
+    return S_OK;
+}
 
 _Use_decl_annotations_
 HRESULT
@@ -253,6 +417,7 @@ _Use_decl_annotations_
 HRESULT
 QcdxPreparePresentTransfer(
     D3D12DDI_HCOMMANDLIST                  hList,
+    BOOL                                   allowGpuPublish,
     std::shared_ptr<QcdxPresentTransfer>  *pTransfer,
     ID3D12CommandList                    **ppCommands
     )
@@ -267,11 +432,13 @@ QcdxPreparePresentTransfer(
     D3D12_HEAP_PROPERTIES                properties = {};
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT   footprint = {};
     UINT64                               bytes = 0;
+    UINT64                               stagingBytes = 0;
     D3D12_RESOURCE_BARRIER               barrier = {};
     D3D12_TEXTURE_COPY_LOCATION          destination = {};
     D3D12_TEXTURE_COPY_LOCATION          from = {};
     D3DDDICB_LOCK2                       lock = {};
     BOOL                                 needRecord = FALSE;
+    BOOL                                 wantGpuPublish = FALSE;
     HRESULT                              status;
 
     *ppCommands = nullptr;
@@ -292,16 +459,48 @@ QcdxPreparePresentTransfer(
     pDevice = pSurface->pDevice->pDevice;
     sourceDesc = source->pResource->GetDesc();
     pDevice->GetCopyableFootprints(&sourceDesc, 0, 1, 0, &footprint, nullptr, nullptr, &bytes);
+    stagingBytes = UINT64(footprint.Footprint.RowPitch) * pSurface->layout.height;
+
+    wantGpuPublish =
+        allowGpuPublish &&
+        InterlockedCompareExchange(&pSurface->pDevice->gpuPublishEnabled, 0, 0) != 0 &&
+        QcdxFormatSupportsGpuPublish(pSurface->layout.format) &&
+        pSurface->layout.width <= 0x4000u &&
+        pSurface->layout.height <= 0x4000u &&
+        (pSurface->layout.pitch & 31u) == 0 &&
+        footprint.Footprint.RowPitch >= pSurface->layout.width * 4u &&
+        footprint.Footprint.RowPitch <= 0x7fffu * 64u &&
+        (footprint.Footprint.RowPitch & 31u) == 0 &&
+        stagingBytes >= bytes &&
+        stagingBytes <= 0x10000000ULL;
 
     AcquireSRWLockExclusive(&pSurface->slotLock);
-    if (!pSurface->freeSlots.empty()) {
-        slot = std::move(pSurface->freeSlots.back());
-        pSurface->freeSlots.pop_back();
+    for (SIZE_T i = pSurface->freeSlots.size(); i > 0; --i) {
+        QcdxPresentSlot *pCandidate = pSurface->freeSlots[i - 1].get();
+        UINT64           expectedBytes = wantGpuPublish ? stagingBytes : bytes;
+
+        if (pCandidate->gpuPublish == wantGpuPublish &&
+            pCandidate->bytes == expectedBytes &&
+            QcdxSlotIsReady(pCandidate)) {
+            slot = std::move(pSurface->freeSlots[i - 1]);
+            pSurface->freeSlots.erase(pSurface->freeSlots.begin() + (i - 1));
+            break;
+        }
     }
     ReleaseSRWLockExclusive(&pSurface->slotLock);
 
-    if (slot && slot->bytes != bytes) {
-        slot.reset();
+    if (!slot && wantGpuPublish) {
+        status = QcdxCreatePublishSourceSlot(pSurface, &footprint, stagingBytes, &slot);
+        if (SUCCEEDED(status) && slot) {
+            needRecord = TRUE;
+        }
+        else {
+            QcdxTraceInitialization(pSurface->pDevice, "gpu-publish-slot-fallback",
+                                    pSurface->layout.width, pSurface->layout.height,
+                                    footprint.Footprint.RowPitch, status);
+            InterlockedExchange(&pSurface->pDevice->gpuPublishEnabled, 0);
+            wantGpuPublish = FALSE;
+        }
     }
 
     if (!slot) {
@@ -312,6 +511,7 @@ QcdxPreparePresentTransfer(
             return E_OUTOFMEMORY;
         }
 
+        slot->pDevice = pSurface->pDevice;
         slot->footprint = footprint;
         slot->bytes = bytes;
         properties.Type = D3D12_HEAP_TYPE_READBACK;
@@ -343,7 +543,7 @@ QcdxPreparePresentTransfer(
 
         needRecord = TRUE;
     }
-    else if (slot->pCachedSource != source->pResource) {
+    else if (!needRecord && slot->pCachedSource != source->pResource) {
         status = slot->pAllocator->Reset();
         if (FAILED(status)) {
             return status;
@@ -381,7 +581,100 @@ QcdxPreparePresentTransfer(
         slot->pCachedSource = source->pResource;
     }
 
-    /* Lock before adding this job's context wait, which also orders the primary. */
+    if (slot->gpuPublish) {
+        if (!pSurface->resident) {
+            status = QcdxMakeAllocationResident(pSurface->pDevice, pSurface->hAllocation);
+            if (SUCCEEDED(status)) {
+                pSurface->resident = TRUE;
+            }
+            else {
+                QcdxTraceInitialization(pSurface->pDevice, "gpu-publish-dst-resident-fallback",
+                                        pSurface->layout.width, pSurface->layout.height, 0, status);
+                InterlockedExchange(&pSurface->pDevice->gpuPublishEnabled, 0);
+                slot->gpuPublish = FALSE;
+            }
+        }
+    }
+
+    if (slot->gpuPublish) {
+        transfer->gpuPublish = TRUE;
+    }
+    else {
+        /* Lock before adding this job's context wait, which also orders the primary. */
+        lock.hAllocation = pSurface->hAllocation;
+        status = pSurface->pDevice->kernelCallbacks.pfnLock2Cb(
+            pSurface->pDevice->hRuntimeDevice.handle, &lock);
+        if (FAILED(status)) {
+            return status;
+        }
+
+        transfer->locked = TRUE;
+        transfer->pDisplayPixels = lock.pData;
+        if (!transfer->pDisplayPixels) {
+            return E_FAIL;
+        }
+    }
+
+    transfer->pSlot = std::move(slot);
+    *ppCommands = transfer->pSlot->pCommands;
+    *pTransfer = std::move(transfer);
+    return S_OK;
+}
+
+_Use_decl_annotations_
+BOOL
+QcdxIsGpuPublishTransfer(
+    const std::shared_ptr<QcdxPresentTransfer> *pTransfer
+    )
+{
+    return pTransfer && *pTransfer && (*pTransfer)->gpuPublish;
+}
+
+_Use_decl_annotations_
+VOID
+QcdxGetGpuPublishOperands(
+    const std::shared_ptr<QcdxPresentTransfer> *pTransfer,
+    D3DKMT_HANDLE                              *pSourceAllocation,
+    D3DKMT_HANDLE                              *pDestinationAllocation,
+    UINT32                                     *pWidth,
+    UINT32                                     *pHeight
+    )
+{
+    QcdxPresentTransfer *pTransferData = pTransfer->get();
+    QcdxPresentSurface  *pSurface = pTransferData->pSource->pSurface.get();
+
+    *pSourceAllocation = pTransferData->pSlot->hPublishSource;
+    *pDestinationAllocation = pSurface->hAllocation;
+    *pWidth = pSurface->layout.width;
+    *pHeight = pSurface->layout.height;
+}
+
+_Use_decl_annotations_
+VOID
+QcdxAttachGpuPublishFence(
+    const std::shared_ptr<QcdxPresentTransfer> *pTransfer,
+    const std::shared_ptr<QcdxBlitFence>       *pBlitFence,
+    UINT64                                      fenceValue
+    )
+{
+    QcdxPresentSlot *pSlot = (*pTransfer)->pSlot.get();
+
+    pSlot->pBlitFence = *pBlitFence;
+    pSlot->blitFenceValue = fenceValue;
+}
+
+_Use_decl_annotations_
+HRESULT
+QcdxFallbackPresentTransferToCpu(
+    const std::shared_ptr<QcdxPresentTransfer> *pTransfer
+    )
+{
+    QcdxPresentTransfer *pTransferData = pTransfer->get();
+    QcdxPresentSurface  *pSurface = pTransferData->pSource->pSurface.get();
+    D3DDDICB_LOCK2       lock = {};
+    HRESULT              status;
+
+    pTransferData->gpuPublish = FALSE;
     lock.hAllocation = pSurface->hAllocation;
     status = pSurface->pDevice->kernelCallbacks.pfnLock2Cb(
         pSurface->pDevice->hRuntimeDevice.handle, &lock);
@@ -389,16 +682,9 @@ QcdxPreparePresentTransfer(
         return status;
     }
 
-    transfer->locked = TRUE;
-    transfer->pDisplayPixels = lock.pData;
-    if (!transfer->pDisplayPixels) {
-        return E_FAIL;
-    }
-
-    transfer->pSlot = std::move(slot);
-    *ppCommands = transfer->pSlot->pCommands;
-    *pTransfer = std::move(transfer);
-    return S_OK;
+    pTransferData->locked = TRUE;
+    pTransferData->pDisplayPixels = lock.pData;
+    return pTransferData->pDisplayPixels ? S_OK : E_FAIL;
 }
 
 _Use_decl_annotations_
@@ -414,15 +700,24 @@ QcdxPublishPresentTransfer(
     D3DDDICB_UNLOCK2     unlock = {};
     D3D12_RANGE          readRange = {0, static_cast<SIZE_T>(pSlot->bytes)};
     D3D12_RANGE          writtenRange = {};
-    VOID                *pPixels = nullptr;
+    VOID                *pPixels = pSlot->pMappedPixels;
+    BOOL                 mappedLocally = FALSE;
     UINT32               row;
     UINT32               rowBytes;
     SIZE_T               totalBytes;
     HRESULT              status;
 
-    status = pSlot->pReadback->Map(0, &readRange, &pPixels);
-    if (FAILED(status)) {
-        return status;
+    if (pTransferData->gpuPublish) {
+        pTransferData->reusable = TRUE;
+        return S_OK;
+    }
+
+    if (!pPixels) {
+        status = pSlot->pReadback->Map(0, &readRange, &pPixels);
+        if (FAILED(status)) {
+            return status;
+        }
+        mappedLocally = TRUE;
     }
 
     rowBytes = pSurface->layout.width * (pSurface->layout.format == 113 ? 8 : 4);
@@ -444,13 +739,15 @@ QcdxPublishPresentTransfer(
     }
 
     MemoryBarrier();
-    pSlot->pReadback->Unmap(0, &writtenRange);
+    if (mappedLocally) {
+        pSlot->pReadback->Unmap(0, &writtenRange);
+    }
     unlock.hAllocation = pSurface->hAllocation;
     status = pDevice->kernelCallbacks.pfnUnlock2Cb(pDevice->hRuntimeDevice.handle, &unlock);
     if (SUCCEEDED(status)) {
         pTransferData->locked = FALSE;
         pTransferData->pDisplayPixels = nullptr;
-        pTransferData->reusable = TRUE;
+        pTransferData->reusable = !pSlot->gpuPublish;
     }
 
     return status;
